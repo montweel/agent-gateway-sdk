@@ -2,6 +2,7 @@ import type { Response, Router } from "express";
 import type { GatewayContext } from "../context";
 import type { AuthenticatedRequest, PendingRow } from "../types";
 import type { ApprovalEdits, Decision } from "../approvals";
+import { editRequiresPro } from "../approvals";
 import { sendError, sendInternalError } from "../utils";
 import { workspaceFilter } from "../protection";
 import { actorOf, readScope } from "./scope";
@@ -104,13 +105,15 @@ export function registerApprovalRoutes(router: Router, ctx: GatewayContext): voi
       }
 
       const rawDecision = (req.body as { decision?: unknown } | undefined)?.decision;
-      const normalized = typeof rawDecision === "string" ? rawDecision.trim().toUpperCase() : "";
+      const normalized = typeof rawDecision === "string" ? rawDecision.trim().toUpperCase().replace(/[\s&-]+/g, "_") : "";
+      // "EDIT_APPROVE" / "EDIT_AND_APPROVE" / "EDIT": an explicit Edit & Approve. Same as APPROVE plus edits.
+      const explicitEdit = normalized === "EDIT" || normalized === "EDIT_APPROVE" || normalized === "EDIT_AND_APPROVE";
       let decision: Decision;
-      if (normalized === "APPROVE" || normalized === "APPROVED") decision = "APPROVE";
+      if (normalized === "APPROVE" || normalized === "APPROVED" || explicitEdit) decision = "APPROVE";
       else if (normalized === "REJECT" || normalized === "REJECTED") decision = "REJECT";
       else if (normalized === "RETRY") decision = "RETRY";
       else {
-        sendError(res, 400, "Bad Request", 'decision must be "APPROVE", "REJECT" or "RETRY".');
+        sendError(res, 400, "Bad Request", 'decision must be "APPROVE", "REJECT", "RETRY" or "EDIT_APPROVE".');
         return;
       }
 
@@ -124,6 +127,17 @@ export function registerApprovalRoutes(router: Router, ctx: GatewayContext): voi
       const b = (req.body ?? {}) as { modifiedBody?: unknown; modifiedQuery?: unknown };
       const edits: ApprovalEdits | undefined =
         b.modifiedBody !== undefined || b.modifiedQuery !== undefined ? { body: b.modifiedBody, query: b.modifiedQuery } : undefined;
+
+      // Fail closed: an Edit & Approve attempt without Pro / Agency / Trial is 403 and never touches the row.
+      if ((explicitEdit || edits !== undefined) && !ctx.license.current().features.payloadPatching) {
+        const refused = editRequiresPro();
+        res.status(refused.status).json(refused.body);
+        return;
+      }
+      if (explicitEdit && edits === undefined) {
+        sendError(res, 400, "Bad Request", "Edit & Approve needs modifiedBody and/or modifiedQuery.");
+        return;
+      }
 
       const result = await approvals.decide(id, decision, actorOf(req), edits);
       res.status(result.status).json(result.body);

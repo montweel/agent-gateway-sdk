@@ -216,8 +216,12 @@ export type LicenseTier = 'COMMUNITY' | 'PRO' | 'AGENCY'
 
 export interface LicenseFeatures {
   multiWorkspace: boolean
+  /** Basic phone approvals (Telegram / Slack Approve & Reject): every tier, Community included. */
   interactiveApprovals: boolean
+  /** Zero-tunnel approval channels at once: Community 1 (Telegram OR Slack), paid 2. */
+  maxPhoneApprovalChannels?: number
   rollbackWebhooks: boolean
+  /** Edit & Approve: Pro, Agency and the trial. */
   payloadPatching: boolean
   auditVerification: boolean
   /** Agency only. */
@@ -365,6 +369,8 @@ export interface SetupResponse {
   bridges?: { telegram: BridgeStatus; slack: BridgeStatus }
   emergency?: EmergencyState
   withinBusinessHours?: boolean
+  /** What the phone-approval section may offer on this plan (older gateways omit it). */
+  phoneApprovals?: { tier: LicenseTier; maxChannels: number; editAndApprove: boolean }
   warnings?: string[]
 }
 

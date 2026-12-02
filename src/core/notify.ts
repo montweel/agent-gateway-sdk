@@ -3,12 +3,26 @@ import type { GatewaySettings, PendingRow } from "./types";
 import type { SettingsStore } from "./settingsStore";
 import type { Redactor } from "./redactor";
 import type { GatewayContext } from "./context";
-import { DEFAULT_WORKSPACE_ID, MAX_NOTIFY_JUSTIFICATION_CHARS, MAX_NOTIFY_PAYLOAD_CHARS, NOTIFY_TIMEOUT_MS, PENDING_TTL_MS } from "./constants";
+import { DEFAULT_WORKSPACE_ID, MAX_NOTIFY_JUSTIFICATION_CHARS, MAX_NOTIFY_PAYLOAD_CHARS, NOTIFY_TIMEOUT_MS, PENDING_TTL_MS, REDACTED } from "./constants";
 import { buildApprovalLink, parseButtonToken, signButtonToken, verifyButtonToken } from "./approvalSigning";
 import type { CallbackDecision } from "./approvalSigning";
 import { findHighRiskFields } from "./utils";
 import { buildSummary, modeLabel, summaryLines } from "./protection";
 import type { LicenseFeatures } from "./license";
+import type { ButtonDecision } from "./approvalSigning";
+import type { ServiceResult } from "./approvals";
+import {
+  CHAT_EDIT_REQUIRES_PRO,
+  EditSessionStore,
+  SLACK_EDIT_BLOCK_ID,
+  SLACK_EDIT_CALLBACK_ID,
+  SLACK_EDIT_INPUT_ACTION_ID,
+  SLACK_EDIT_MAX_CHARS,
+  TELEGRAM_MAX_MESSAGE_CHARS,
+  TOO_LARGE_FOR_CHAT,
+  editablePayload,
+  parseChatEdit,
+} from "./chatEdit";
 import type { Workspace } from "./workspaces";
 
 /**
@@ -92,6 +106,27 @@ export interface BridgeEndpoints {
 
 export const TEST_BUTTON_TOKEN = "mont:test";
 
+/** Telegram callback_data prefix / Slack action_id of the signed in-chat "Edit & Approve" button (see chatEdit.ts). */
+export const EDIT_BUTTON_PREFIX = "mont:E:";
+export const SLACK_EDIT_ACTION_ID = "mont_edit";
+
+/**
+ * Which zero-tunnel button channels (Telegram polling, Slack Socket Mode) may run, given the license.
+ * Community gets one: Telegram when both are configured (deterministic), Slack otherwise. Paid tiers get both.
+ */
+export function phoneButtonChannels(features: LicenseFeatures, n: GatewaySettings["notifications"]): { telegram: boolean; slack: boolean } {
+  if (!features.interactiveApprovals) return { telegram: false, slack: false };
+  let budget = features.maxPhoneApprovalChannels;
+  const telegram = n.telegram.enabled && n.telegram.mode === "polling" && budget-- > 0;
+  const slack = n.slack.enabled && n.slack.mode === "socket" && budget-- > 0;
+  return { telegram, slack };
+}
+
+/** Number of zero-tunnel button channels a notifications config turns on. */
+export function zeroTunnelChannelCount(n: GatewaySettings["notifications"]): number {
+  return (n.telegram.enabled && n.telegram.mode === "polling" ? 1 : 0) + (n.slack.enabled && n.slack.mode === "socket" ? 1 : 0);
+}
+
 // ---------------------------------------------------------------------------
 // Formatting
 // ---------------------------------------------------------------------------
@@ -132,9 +167,26 @@ function links(settings: GatewaySettings, secret: string, n: PendingNotice): { a
   };
 }
 
-function buttonTokens(secret: string, n: PendingNotice): { approve: string; reject: string } {
-  if (n.id === 0) return { approve: TEST_BUTTON_TOKEN, reject: TEST_BUTTON_TOKEN };
-  return { approve: signButtonToken(secret, n.id, "APPROVE", n.queuedAt), reject: signButtonToken(secret, n.id, "REJECT", n.queuedAt) };
+function buttonTokens(secret: string, n: PendingNotice): { approve: string; reject: string; edit: string } {
+  if (n.id === 0) return { approve: TEST_BUTTON_TOKEN, reject: TEST_BUTTON_TOKEN, edit: TEST_BUTTON_TOKEN };
+  return {
+    approve: signButtonToken(secret, n.id, "APPROVE", n.queuedAt),
+    reject: signButtonToken(secret, n.id, "REJECT", n.queuedAt),
+    edit: signButtonToken(secret, n.id, "EDIT", n.queuedAt),
+  };
+}
+
+/** Telegram inline keyboard: Approve / Reject, then Edit & Approve (shown on every tier; Community gets a Pro notice). */
+function telegramKeyboard(t: { approve: string; reject: string; edit: string }): unknown {
+  return {
+    inline_keyboard: [
+      [
+        { text: "✅ Approve", callback_data: t.approve },
+        { text: "⛔ Reject", callback_data: t.reject },
+      ],
+      [{ text: "✏️ Edit & Approve", callback_data: t.edit }],
+    ],
+  };
 }
 
 const escSlack = (s: string): string => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -248,7 +300,8 @@ async function sendSlackWebhook(webhookUrl: string, n: PendingNotice, l: ReturnT
   return slackOk(r);
 }
 
-const PRO_BUTTONS_FOOTER = "One-tap Approve / Reject buttons over Telegram polling and Slack Socket Mode are a Mont Pro feature. Approve this request in the dashboard.";
+const PRO_BUTTONS_FOOTER =
+  "Community includes one zero-tunnel button channel (Telegram polling OR Slack Socket Mode), and it is in use by the other channel. Approve this request in the dashboard, or activate Pro / the 7-day trial to use both.";
 
 async function sendSlackBot(
   base: string,
@@ -265,6 +318,7 @@ async function sendSlackBot(
         elements: [
           { type: "button", action_id: "mont_approve", text: { type: "plain_text", text: "Approve" }, style: "primary", value: t.approve },
           { type: "button", action_id: "mont_reject", text: { type: "plain_text", text: "Reject" }, style: "danger", value: t.reject },
+          { type: "button", action_id: SLACK_EDIT_ACTION_ID, text: { type: "plain_text", text: "Edit & Approve" }, value: t.edit },
         ],
       }
     : null;
@@ -297,7 +351,7 @@ async function sendTelegram(
   } else if (s.mode === "polling") {
     const t = buttonTokens(secret, n);
     payload.text = telegramText(n, null);
-    payload.reply_markup = { inline_keyboard: [[{ text: "✅ Approve", callback_data: t.approve }, { text: "⛔ Reject", callback_data: t.reject }]] };
+    payload.reply_markup = telegramKeyboard(t);
   } else if (l) {
     payload.text = telegramText(n, null);
     payload.reply_markup = { inline_keyboard: [[{ text: "✅ Approve", url: l.approve }, { text: "⛔ Reject", url: l.reject }]] };
@@ -359,7 +413,7 @@ export function createNotifier(
   settingsStore: SettingsStore,
   redactor: Redactor,
   endpoints: BridgeEndpoints,
-  /** Current license features (zero-tunnel buttons are Pro / Agency). */
+  /** Current license features (button channel count, per-client routing). */
   features: () => LicenseFeatures
 ): Notifier {
   async function dispatch(raw: PendingNotice): Promise<ChannelResult[]> {
@@ -386,18 +440,19 @@ export function createNotifier(
     };
     const l = links(settings, secret, n);
     const { slack, telegram, webhook } = settings.notifications;
-    const interactive = features().interactiveApprovals;
+    // Basic Approve / Reject buttons are on every tier; Community runs one zero-tunnel channel.
+    const buttons = phoneButtonChannels(features(), settings.notifications);
     const jobs: Array<Promise<ChannelResult>> = [];
     const guard = (channel: ChannelResult["channel"], p: Promise<ChannelResult>): Promise<ChannelResult> =>
       p.catch((err: unknown) => ({ channel, ok: false, error: err instanceof Error ? err.message : String(err) }));
 
     if (slack.enabled) {
       const channel = n.workspace?.slackChannel || slack.channelId;
-      if (slack.mode === "socket" && slack.botToken && channel) jobs.push(guard("slack", sendSlackBot(endpoints.slackApiBase, slack, secret, n, interactive)));
+      if (slack.mode === "socket" && slack.botToken && channel) jobs.push(guard("slack", sendSlackBot(endpoints.slackApiBase, slack, secret, n, buttons.slack)));
       else if (slack.mode === "webhook" && slack.webhookUrl) jobs.push(guard("slack", sendSlackWebhook(slack.webhookUrl, n, l)));
     }
     if (telegram.enabled && telegram.botToken && (n.workspace?.telegramChatId || telegram.chatId)) {
-      jobs.push(guard("telegram", sendTelegram(endpoints.telegramApiBase, telegram, secret, n, l, interactive)));
+      jobs.push(guard("telegram", sendTelegram(endpoints.telegramApiBase, telegram, secret, n, l, buttons.telegram)));
     }
     if (webhook.enabled && webhook.url) jobs.push(guard("webhook", sendWebhook(webhook.url, webhook.secret, n, l)));
 
@@ -535,6 +590,8 @@ interface TgMessage {
   text?: string;
   from?: { id: number; username?: string };
   chat: { id: number; username?: string };
+  /** Set when the user replied to a message (the Edit & Approve ForceReply prompt). */
+  reply_to_message?: { message_id: number };
 }
 
 /** Rebuilds a notification from a stored (already redacted) approval row. */
@@ -563,14 +620,36 @@ export function noticeFromRow(row: PendingRow, workspace?: Workspace): PendingNo
   };
 }
 
-interface SlackBlockActions {
+/** Socket Mode "interactive" payloads we handle: block_actions (button clicks) and view_submission (modals). */
+interface SlackInteractive {
   type: string;
   user?: { id: string; username?: string; name?: string };
   channel?: { id: string };
   /** Slack sends the clicked message's blocks back with every button click. */
   message?: { ts: string; blocks?: unknown[] };
   actions?: Array<{ action_id?: string; value?: string }>;
+  /** Short-lived id that lets a button click open a modal (views.open). */
+  trigger_id?: string;
+  view?: {
+    callback_id?: string;
+    private_metadata?: string;
+    state?: { values?: Record<string, Record<string, { value?: string | null }>> };
+  };
 }
+type SlackBlockActions = SlackInteractive;
+
+/** What the Edit & Approve modal carries in private_metadata (set by us; the token is re-verified on submit). */
+interface SlackEditMeta {
+  approvalId: number;
+  workspaceId: number;
+  channel: string;
+  messageTs: string | null;
+  /** The signed EDIT button token. */
+  token: string;
+}
+
+/** Answer a modal submission's ack before Slack's 3-second limit. */
+const SLACK_ACK_DEADLINE_MS = 2_500;
 
 /**
  * The message after a decision: the original request details stay (like Telegram, which only
@@ -595,6 +674,64 @@ function clientRouting(ctx: GatewayContext): boolean {
   return ctx.license.current().features.perClientRouting;
 }
 
+const canEditInChat = (ctx: GatewayContext): boolean => ctx.license.current().features.payloadPatching;
+
+/** Which chat / channel may decide a workspace's approvals (the workspace's own one on Agency). */
+function decidingChannel(ctx: GatewayContext, workspaceId: number | null): { telegramChatId: string; slackChannel: string } {
+  const ws = clientRouting(ctx) ? ctx.workspaces.get(workspaceId ?? DEFAULT_WORKSPACE_ID) : undefined;
+  const n = ctx.settings.get().notifications;
+  return { telegramChatId: ws?.telegramChatId || n.telegram.chatId, slackChannel: ws?.slackChannel || n.slack.channelId };
+}
+
+/**
+ * Verifies a button token against its queued row and that the tap came from the chat / channel
+ * that may decide that row's workspace. Returns the full row on success.
+ */
+async function resolveButton(
+  ctx: GatewayContext,
+  token: string,
+  origin: TapOrigin
+): Promise<{ ok: true; decision: ButtonDecision; row: PendingRow } | { ok: false; text: string }> {
+  const parsed = parseButtonToken(token);
+  if (!parsed) return { ok: false, text: "This button is not valid." };
+  const row = await ctx.db.get<PendingRow>("SELECT * FROM pending_actions WHERE id = ?", [parsed.id]);
+  if (!row || !verifyButtonToken(ctx.settings.approvalSigningSecret(), parsed, row.timestamp)) {
+    return { ok: false, text: "This button is not valid for that request." };
+  }
+  const allowedIn = decidingChannel(ctx, row.workspace_id);
+  const allowed = origin.channel === "telegram" ? origin.chatMatches(allowedIn.telegramChatId) : origin.channelId === allowedIn.slackChannel;
+  if (!allowed) {
+    console.error(`[agent-gateway] Refused a ${origin.channel} button for action #${parsed.id} from a chat that does not belong to its workspace.`);
+    return { ok: false, text: `#${parsed.id} belongs to another client workspace; it can only be decided from that workspace's chat or the dashboard.` };
+  }
+  return { ok: true, decision: parsed.decision, row };
+}
+
+/** Chat wording for a decide() result. `settled` = the message's buttons can no longer do anything. */
+function describeOutcome(result: ServiceResult, id: number, actor: string, edited = false): { ok: boolean; settled: boolean; text: string } {
+  const body = result.body as { status?: string; message?: string; replayStatus?: number; alreadyTaken?: boolean; decided_by?: string | null };
+  if (result.status >= 200 && result.status < 300) {
+    const verb =
+      body.status === "REJECTED"
+        ? "⛔ Rejected"
+        : edited
+          ? body.status === "EXECUTING"
+            ? "✏️ Edited & Approved (executing)"
+            : "✏️ Edited & Approved"
+          : body.status === "EXECUTING"
+            ? "✅ Approved (executing)"
+            : "✅ Approved and executed";
+    return { ok: true, settled: true, text: `${verb} #${id} by ${actor}${body.replayStatus !== undefined ? ` · target replied HTTP ${body.replayStatus}` : ""}` };
+  }
+  if (body.alreadyTaken) {
+    // Second tap, or decided elsewhere (dashboard / another approver / phone link) first.
+    const state =
+      body.status === "EXPIRED" ? "it expired before anyone decided it" : `it is already ${String(body.status ?? "decided").toLowerCase()}${body.decided_by ? ` by ${body.decided_by}` : ""}`;
+    return { ok: false, settled: true, text: `ℹ️ Already handled: #${id} was not changed, ${state}.` };
+  }
+  return { ok: false, settled: false, text: `#${id} not changed: ${body.message ?? "it could not be decided."}` };
+}
+
 function telegramChatMatcher(chat: { id: number; username?: string }): (configured: string) => boolean {
   return (configured) => {
     const c = configured.trim();
@@ -608,36 +745,19 @@ function telegramChatMatcher(chat: { id: number; username?: string }): (configur
  * already decided / expired before this tap), so the bridge removes them.
  */
 async function decideFromButton(ctx: GatewayContext, token: string, actor: string, origin: TapOrigin): Promise<{ ok: boolean; settled: boolean; text: string }> {
-  const parsed = parseButtonToken(token);
-  if (!parsed) return { ok: false, settled: false, text: "This button is not valid." };
-  const row = await ctx.db.get<Pick<PendingRow, "id" | "timestamp" | "workspace_id">>("SELECT id, timestamp, workspace_id FROM pending_actions WHERE id = ?", [parsed.id]);
-  if (!row || !verifyButtonToken(ctx.settings.approvalSigningSecret(), parsed, row.timestamp)) {
-    return { ok: false, settled: false, text: "This button is not valid for that request." };
-  }
-  // The request's workspace decides which chat / channel may approve it.
-  const ws = clientRouting(ctx) ? ctx.workspaces.get(row.workspace_id ?? DEFAULT_WORKSPACE_ID) : undefined;
-  const n = ctx.settings.get().notifications;
-  const allowed =
-    origin.channel === "telegram"
-      ? origin.chatMatches(ws?.telegramChatId || n.telegram.chatId)
-      : origin.channelId === (ws?.slackChannel || n.slack.channelId);
-  if (!allowed) {
-    console.error(`[agent-gateway] Refused a ${origin.channel} button for action #${parsed.id} from a chat that does not belong to its workspace.`);
-    return { ok: false, settled: false, text: `#${parsed.id} belongs to another client workspace; it can only be decided from that workspace's chat or the dashboard.` };
-  }
-  const result = await ctx.approvals.decide(parsed.id, parsed.decision as CallbackDecision, actor);
-  const body = result.body as { status?: string; message?: string; replayStatus?: number; alreadyTaken?: boolean; decided_by?: string | null };
-  if (result.status >= 200 && result.status < 300) {
-    const verb = body.status === "REJECTED" ? "⛔ Rejected" : body.status === "EXECUTING" ? "✅ Approved (executing)" : "✅ Approved and executed";
-    return { ok: true, settled: true, text: `${verb} #${parsed.id} by ${actor}${body.replayStatus !== undefined ? ` · target replied HTTP ${body.replayStatus}` : ""}` };
-  }
-  if (body.alreadyTaken) {
-    // Second tap, or decided elsewhere (dashboard / another approver / phone link) first.
-    const state =
-      body.status === "EXPIRED" ? "it expired before anyone decided it" : `it is already ${String(body.status ?? "decided").toLowerCase()}${body.decided_by ? ` by ${body.decided_by}` : ""}`;
-    return { ok: false, settled: true, text: `ℹ️ Already handled: #${parsed.id} was not changed, ${state}.` };
-  }
-  return { ok: false, settled: false, text: `#${parsed.id} not changed: ${body.message ?? "it could not be decided."}` };
+  const resolved = await resolveButton(ctx, token, origin);
+  if (!resolved.ok) return { ok: false, settled: false, text: resolved.text };
+  // An EDIT token never decides on its own (the bridges route it to the edit flow before this).
+  if (resolved.decision === "EDIT") return { ok: false, settled: false, text: "This button is not valid." };
+  const result = await ctx.approvals.decide(resolved.row.id, resolved.decision as CallbackDecision, actor);
+  return describeOutcome(result, resolved.row.id, actor);
+}
+
+/** "Not PENDING any more" wording for an Edit & Approve tap on a decided / expired row. */
+function notPendingText(row: PendingRow): string {
+  return row.status === "EXPIRED" || (row.expires_at !== null && row.expires_at <= Date.now())
+    ? `ℹ️ #${row.id} expired before anyone decided it; nothing to edit.`
+    : `ℹ️ Already handled: #${row.id} is already ${row.status.toLowerCase()}${row.decided_by ? ` by ${row.decided_by}` : ""}; nothing to edit.`;
 }
 
 export function createApprovalBridges(ctx: GatewayContext, endpoints: BridgeEndpoints): ApprovalBridges {
@@ -705,6 +825,11 @@ export function createApprovalBridges(ctx: GatewayContext, endpoints: BridgeEndp
       await answer("Test button works. Real buttons approve or reject the request.");
       return;
     }
+    if (cq.data?.startsWith(EDIT_BUTTON_PREFIX)) {
+      await startTelegramEdit(token, cq, matcher, answer);
+      statuses.telegram.lastEventAt = new Date().toISOString();
+      return;
+    }
     await answer("Working on it…");
     const actor = `telegram:${cq.from.username ? `@${cq.from.username}` : cq.from.id}`;
     const outcome = await decideFromButton(ctx, cq.data ?? "", actor, { channel: "telegram", chatMatches: matcher });
@@ -717,12 +842,160 @@ export function createApprovalBridges(ctx: GatewayContext, endpoints: BridgeEndp
     statuses.telegram.lastEventAt = new Date().toISOString();
   }
 
+  // ---- Telegram Edit & Approve (ForceReply, 100% outbound long-polling) ----
+  const editSessions = new EditSessionStore();
+
+  /**
+   * Edit & Approve tap. Community: tapper-only pop-up, nothing changes. Pro / Agency / Trial: after
+   * the same token + chat checks as Approve / Reject, send a ForceReply prompt holding the current
+   * JSON and remember it for 10 minutes; the approver answers by replying to that prompt.
+   */
+  async function startTelegramEdit(
+    token: string,
+    cq: TgCallbackQuery,
+    matcher: (configured: string) => boolean,
+    answer: (text: string, alert?: boolean) => Promise<unknown>
+  ): Promise<void> {
+    if (!canEditInChat(ctx)) {
+      await answer(CHAT_EDIT_REQUIRES_PRO, true);
+      return;
+    }
+    const resolved = await resolveButton(ctx, cq.data ?? "", { channel: "telegram", chatMatches: matcher });
+    if (!resolved.ok || resolved.decision !== "EDIT" || !cq.message) {
+      await answer(resolved.ok ? "This button is not valid." : resolved.text, true);
+      return;
+    }
+    await ctx.approvals.expireStale();
+    const row = (await ctx.db.get<PendingRow>("SELECT * FROM pending_actions WHERE id = ?", [resolved.row.id])) ?? resolved.row;
+    if (row.status !== "PENDING") {
+      await answer(notPendingText(row), true);
+      return;
+    }
+    const chatId = cq.message.chat.id;
+    const say = (text: string): Promise<unknown> =>
+      tg("sendMessage", token, { chat_id: chatId, text, reply_to_message_id: cq.message?.message_id }).catch(() => undefined);
+    const payload = editablePayload(row.body);
+    if (!payload) {
+      await answer("This request has no JSON payload to edit in chat.", true);
+      await say(`#${row.id} has no JSON payload that can be edited in chat. Use the Mont dashboard, or Approve / Reject it as is.`);
+      return;
+    }
+    const who = cq.from.username ? `@${cq.from.username} ` : "";
+    const prompt =
+      `✏️ <b>Edit &amp; Approve #${row.id}</b> · ${escHtml(row.method)} <code>${escHtml(row.path)}</code>\n` +
+      `${escHtml(who)}Reply to <b>this message</b> with the edited JSON, or <code>cancel</code>. ` +
+      `Values shown as ${escHtml(REDACTED)} keep their real value if left unchanged. The rule and spending budget are re-checked against your edit. Expires in 10 minutes.\n` +
+      `<pre>${escHtml(payload.pretty)}</pre>`;
+    if (prompt.length > TELEGRAM_MAX_MESSAGE_CHARS) {
+      await answer("Too large to edit in Telegram: use the dashboard.", true);
+      await say(TOO_LARGE_FOR_CHAT(row.id, "Telegram"));
+      return;
+    }
+    await answer("Reply to the next message with the edited JSON.");
+    const sent = (await tg("sendMessage", token, {
+      chat_id: chatId,
+      text: prompt,
+      parse_mode: "HTML",
+      reply_to_message_id: cq.message.message_id,
+      reply_markup: { force_reply: true, selective: true, input_field_placeholder: "Edited JSON, or cancel" },
+    }).catch(() => null)) as { ok?: boolean; result?: { message_id?: number } } | null;
+    const promptId = sent?.result?.message_id;
+    if (!sent?.ok || typeof promptId !== "number") {
+      console.error(`[agent-gateway] Could not send the Telegram Edit & Approve prompt for #${row.id}.`);
+      return;
+    }
+    editSessions.add(promptId, {
+      approvalId: row.id,
+      workspaceId: row.workspace_id ?? DEFAULT_WORKSPACE_ID,
+      chatId: String(chatId),
+      originalMessageId: cq.message.message_id,
+      userId: cq.from.id,
+    });
+  }
+
+  /**
+   * A reply to an Edit & Approve prompt. Returns false when the message is not a reply to a live
+   * prompt in this chat (it is then handled as an ordinary message / command).
+   */
+  async function handleTelegramEditReply(token: string, s: GatewaySettings["notifications"]["telegram"], m: TgMessage): Promise<boolean> {
+    const promptId = m.reply_to_message?.message_id;
+    if (typeof promptId !== "number") return false;
+    const session = editSessions.get(m.chat.id, promptId);
+    if (!session) return false;
+    const reply = (t: string): Promise<unknown> =>
+      tg("sendMessage", token, { chat_id: m.chat.id, text: t, reply_to_message_id: m.message_id, disable_web_page_preview: true }).catch(() => undefined);
+
+    // Strict authorization: the session's chat, still the chat allowed for that workspace, an
+    // approver, and the same person who started the edit.
+    const allowedChat = decidingChannel(ctx, session.workspaceId).telegramChatId;
+    if (String(m.chat.id) !== session.chatId || !telegramChatMatcher(m.chat)(allowedChat)) {
+      console.error(`[agent-gateway] Ignored an Edit & Approve reply for #${session.approvalId} from an unexpected chat (${m.chat.id}).`);
+      return true;
+    }
+    const approvers = approverList(s.approverIds);
+    if (approvers.length > 0 && (!m.from || !approvers.includes(String(m.from.id)))) {
+      await reply("You are not on the approver list for this gateway; nothing was changed.");
+      return true;
+    }
+    if (!m.from || m.from.id !== session.userId) {
+      await reply("Only the approver who tapped Edit & Approve can submit this edit; nothing was changed.");
+      return true;
+    }
+    statuses.telegram.lastEventAt = new Date().toISOString();
+    if (!canEditInChat(ctx)) {
+      editSessions.delete(m.chat.id, promptId);
+      await reply(CHAT_EDIT_REQUIRES_PRO);
+      return true;
+    }
+    const id = session.approvalId;
+    const text = (m.text ?? "").trim();
+    if (/^cancel$/i.test(text)) {
+      editSessions.delete(m.chat.id, promptId);
+      await reply(`Edit cancelled. #${id} was not changed and is still waiting: Approve, Reject or Edit it again.`);
+      return true;
+    }
+    await ctx.approvals.expireStale();
+    const row = await ctx.db.get<PendingRow>("SELECT * FROM pending_actions WHERE id = ?", [id]);
+    if (!row || row.status !== "PENDING") {
+      editSessions.forApproval(id);
+      await reply(row ? notPendingText(row) : `#${id} no longer exists; nothing was changed.`);
+      return true;
+    }
+    const parsed = parseChatEdit(text, editablePayload(row.body)?.value);
+    if (!parsed.ok) {
+      // The session stays open: reply to the prompt again.
+      await reply(`${parsed.message}\n#${id} was not changed. Reply to the Edit & Approve prompt again with valid JSON, or "cancel".`);
+      return true;
+    }
+    const actor = `telegram:${m.from.username ? `@${m.from.username}` : m.from.id}`;
+    const result = await ctx.approvals.decide(id, "APPROVE", actor, { body: parsed.value });
+    const outcome = describeOutcome(result, id, actor, true);
+    if (!outcome.settled) {
+      // Rule / budget / validation refusal: nothing ran; the session stays open for another try.
+      await reply(`${outcome.text}\nReply to the Edit & Approve prompt again with a different edit, or "cancel".`);
+      return true;
+    }
+    editSessions.forApproval(id);
+    await reply(outcome.text);
+    const ws = ctx.workspaces.get(row.workspace_id ?? DEFAULT_WORKSPACE_ID);
+    await tg("editMessageText", token, {
+      chat_id: m.chat.id,
+      message_id: session.originalMessageId,
+      text: `${telegramText(noticeFromRow(row, ws), null)}\n\n<b>${escHtml(outcome.text)}</b>`.slice(0, TELEGRAM_MAX_MESSAGE_CHARS),
+      parse_mode: "HTML",
+      disable_web_page_preview: true,
+      reply_markup: { inline_keyboard: [] },
+    }).catch(() => undefined);
+    return true;
+  }
+
   /**
    * Bot commands from the owner's phone. Same trust rules as buttons: only the configured chat,
    * and only listed approvers when an approver list is set.
    *   /status  /pending  /lockdown [reason]  /approvalonly [reason]  /resume  /help
    */
   async function handleTelegramMessage(token: string, s: GatewaySettings["notifications"]["telegram"], m: TgMessage): Promise<void> {
+    if (await handleTelegramEditReply(token, s, m)) return;
     const text = (m.text ?? "").trim();
     if (!text.startsWith("/")) return;
     const reply = (t: string): Promise<unknown> =>
@@ -814,8 +1087,8 @@ export function createApprovalBridges(ctx: GatewayContext, endpoints: BridgeEndp
         await nap(5_000);
         continue;
       }
-      if (!ctx.license.current().features.interactiveApprovals) {
-        set("telegram", "disabled", "Telegram polling (buttons and bot commands) needs a Mont Pro or Agency license.");
+      if (!phoneButtonChannels(ctx.license.current().features, ctx.settings.get().notifications).telegram) {
+        set("telegram", "disabled", "Telegram polling is not available on this license.");
         await releaseLease(ctx, "telegram");
         await nap(5_000);
         continue;
@@ -891,7 +1164,9 @@ export function createApprovalBridges(ctx: GatewayContext, endpoints: BridgeEndp
 
   async function handleSlackAction(s: GatewaySettings["notifications"]["slack"], p: SlackBlockActions): Promise<void> {
     const action = p.actions?.[0];
-    if (!action || (action.action_id !== "mont_approve" && action.action_id !== "mont_reject")) return;
+    if (!action || (action.action_id !== "mont_approve" && action.action_id !== "mont_reject" && action.action_id !== SLACK_EDIT_ACTION_ID)) return;
+    // A socket opened before a license / settings change: refuse taps once Slack lost its button entitlement.
+    if (!phoneButtonChannels(ctx.license.current().features, ctx.settings.get().notifications).slack) return;
     const channelId = p.channel?.id ?? "";
     // The global channel, or a client workspace's own channel.
     if (!channelId || (channelId !== s.channelId && !(clientRouting(ctx) && ctx.workspaces.list().some((w) => w.slackChannel === channelId)))) {
@@ -908,6 +1183,11 @@ export function createApprovalBridges(ctx: GatewayContext, endpoints: BridgeEndp
     }
     if (action.value === TEST_BUTTON_TOKEN) {
       await reply("Test button works. Real buttons approve or reject the request.");
+      return;
+    }
+    if (action.action_id === SLACK_EDIT_ACTION_ID) {
+      await openSlackEditModal(s, p, action.value ?? "", channelId, userId);
+      statuses.slack.lastEventAt = new Date().toISOString();
       return;
     }
     const actor = `slack:${p.user?.username ?? p.user?.name ?? userId}`;
@@ -927,6 +1207,152 @@ export function createApprovalBridges(ctx: GatewayContext, endpoints: BridgeEndp
     statuses.slack.lastEventAt = new Date().toISOString();
   }
 
+  // ---- Slack Edit & Approve (views.open modal over Socket Mode) ----
+  const ephemeral = (s: GatewaySettings["notifications"]["slack"], channel: string, user: string, text: string): Promise<unknown> =>
+    slackApi("chat.postEphemeral", s.botToken, { channel, user, text }).catch(() => undefined);
+
+  /**
+   * Edit & Approve click (the envelope is already acked). Community: ephemeral Pro notice, nothing
+   * changes. Pro / Agency / Trial: same token + channel checks as Approve / Reject, then a modal
+   * pre-filled with the current JSON. The signed token travels in private_metadata and is verified
+   * again on submit.
+   */
+  async function openSlackEditModal(s: GatewaySettings["notifications"]["slack"], p: SlackInteractive, token: string, channelId: string, userId: string): Promise<void> {
+    if (!canEditInChat(ctx)) {
+      await ephemeral(s, channelId, userId, CHAT_EDIT_REQUIRES_PRO);
+      return;
+    }
+    const resolved = await resolveButton(ctx, token, { channel: "slack", channelId });
+    if (!resolved.ok || resolved.decision !== "EDIT") {
+      await ephemeral(s, channelId, userId, resolved.ok ? "This button is not valid." : resolved.text);
+      return;
+    }
+    await ctx.approvals.expireStale();
+    const row = (await ctx.db.get<PendingRow>("SELECT * FROM pending_actions WHERE id = ?", [resolved.row.id])) ?? resolved.row;
+    if (row.status !== "PENDING") {
+      await ephemeral(s, channelId, userId, notPendingText(row));
+      return;
+    }
+    const payload = editablePayload(row.body);
+    if (!payload) {
+      await ephemeral(s, channelId, userId, `#${row.id} has no JSON payload that can be edited in Slack. Use the Mont dashboard, or Approve / Reject it as is.`);
+      return;
+    }
+    if (payload.pretty.length > SLACK_EDIT_MAX_CHARS) {
+      await ephemeral(s, channelId, userId, TOO_LARGE_FOR_CHAT(row.id, "Slack"));
+      return;
+    }
+    if (!p.trigger_id) {
+      await ephemeral(s, channelId, userId, `Slack did not send a trigger for #${row.id}, so the edit form could not open. Try again, or use the dashboard.`);
+      return;
+    }
+    const meta: SlackEditMeta = {
+      approvalId: row.id,
+      workspaceId: row.workspace_id ?? DEFAULT_WORKSPACE_ID,
+      channel: channelId,
+      messageTs: p.message?.ts ?? null,
+      token,
+    };
+    const opened = await slackApi("views.open", s.botToken, {
+      trigger_id: p.trigger_id,
+      view: {
+        type: "modal",
+        callback_id: SLACK_EDIT_CALLBACK_ID,
+        private_metadata: JSON.stringify(meta),
+        title: { type: "plain_text", text: `Edit & Approve #${row.id}`.slice(0, 24) },
+        submit: { type: "plain_text", text: "Approve with edits" },
+        close: { type: "plain_text", text: "Cancel" },
+        blocks: [
+          {
+            type: "section",
+            text: {
+              type: "mrkdwn",
+              text:
+                `*${escSlack(row.method)}* \`${escSlack(row.path)}\`\n` +
+                `Change any value, then submit. Values shown as ${escSlack(REDACTED)} keep their real value if left unchanged. ` +
+                "The rule and spending budget are re-checked against your edit.",
+            },
+          },
+          {
+            type: "input",
+            block_id: SLACK_EDIT_BLOCK_ID,
+            label: { type: "plain_text", text: "Payload (JSON)" },
+            element: { type: "plain_text_input", action_id: SLACK_EDIT_INPUT_ACTION_ID, multiline: true, initial_value: payload.pretty },
+          },
+        ],
+      },
+    }).catch((e: unknown) => ({ ok: false, error: e instanceof Error ? e.message : String(e) }));
+    if (!opened.ok) await ephemeral(s, channelId, userId, `The edit form for #${row.id} could not open (${opened.error ?? "unknown error"}). Use the dashboard, or try again.`);
+  }
+
+  /**
+   * Modal submission. Validation and refusals are answered IN the Socket Mode ack
+   * ({ response_action: "errors" }) so the modal stays open with an inline error. Only once the
+   * dry run (previewEdit: same rule + budget checks as decide) passes is the modal closed and
+   * decide() run; its result updates the original message.
+   *
+   * `ack(payload)` sends the envelope ack once and returns false if it was already sent (deadline).
+   */
+  async function handleSlackViewSubmission(s: GatewaySettings["notifications"]["slack"], p: SlackInteractive, ack: (payload: unknown) => boolean): Promise<void> {
+    const errors = (message: string): void => {
+      ack({ response_action: "errors", errors: { [SLACK_EDIT_BLOCK_ID]: message.slice(0, 1900) } });
+    };
+    let meta: SlackEditMeta;
+    try {
+      meta = JSON.parse(p.view?.private_metadata ?? "") as SlackEditMeta;
+      if (!Number.isInteger(meta.approvalId) || typeof meta.channel !== "string" || typeof meta.token !== "string") throw new Error("bad metadata");
+    } catch {
+      errors("This edit form is no longer valid. Close it and tap Edit & Approve again.");
+      return;
+    }
+    const userId = p.user?.id ?? "";
+    const approvers = approverList(s.approverIds);
+    if (approvers.length > 0 && !approvers.includes(userId)) {
+      errors("You are not on the approver list for this gateway; nothing was changed.");
+      return;
+    }
+    // Re-verified server-side: the plan may have changed while the modal was open.
+    if (!canEditInChat(ctx)) {
+      errors(CHAT_EDIT_REQUIRES_PRO);
+      return;
+    }
+    const resolved = await resolveButton(ctx, meta.token, { channel: "slack", channelId: meta.channel });
+    if (!resolved.ok || resolved.decision !== "EDIT" || resolved.row.id !== meta.approvalId) {
+      errors(resolved.ok ? "This edit form is no longer valid." : resolved.text);
+      return;
+    }
+    const id = meta.approvalId;
+    const text = p.view?.state?.values?.[SLACK_EDIT_BLOCK_ID]?.[SLACK_EDIT_INPUT_ACTION_ID]?.value ?? "";
+    const parsed = parseChatEdit(text, editablePayload(resolved.row.body)?.value);
+    if (!parsed.ok) {
+      errors(parsed.message);
+      return;
+    }
+    const edits = { body: parsed.value };
+    const refused = await ctx.approvals.previewEdit(id, edits);
+    if (refused) {
+      errors(String((refused.body as { message?: unknown }).message ?? "This edit cannot be approved."));
+      return;
+    }
+    // Close the modal. If the ack deadline already passed, Slack showed an error: do not execute.
+    if (!ack(null)) return;
+    const actor = `slack:${p.user?.username ?? p.user?.name ?? userId}`;
+    const result = await ctx.approvals.decide(id, "APPROVE", actor, edits);
+    const outcome = describeOutcome(result, id, actor, true);
+    if (outcome.settled && meta.messageTs) {
+      const ws = ctx.workspaces.get(resolved.row.workspace_id ?? DEFAULT_WORKSPACE_ID);
+      await slackApi("chat.update", s.botToken, {
+        channel: meta.channel,
+        ts: meta.messageTs,
+        text: outcome.text,
+        blocks: settledSlackBlocks(slackBlocks(noticeFromRow(resolved.row, ws), null, null), outcome.text),
+      }).catch(() => undefined);
+    }
+    // Refused between the dry run and the claim (e.g. decided elsewhere a moment earlier): tell the approver.
+    if (!outcome.ok) await ephemeral(s, meta.channel, userId, outcome.text);
+    statuses.slack.lastEventAt = new Date().toISOString();
+  }
+
   async function slackLoop(): Promise<void> {
     while (!stopped) {
       const s = ctx.settings.get().notifications.slack;
@@ -936,8 +1362,12 @@ export function createApprovalBridges(ctx: GatewayContext, endpoints: BridgeEndp
         await nap(5_000);
         continue;
       }
-      if (!ctx.license.current().features.interactiveApprovals) {
-        set("slack", "disabled", "Slack Socket Mode buttons need a Mont Pro or Agency license.");
+      if (!phoneButtonChannels(ctx.license.current().features, ctx.settings.get().notifications).slack) {
+        set(
+          "slack",
+          "disabled",
+          "Community includes one zero-tunnel approval channel and Telegram polling is using it. Turn Telegram polling off, or activate Pro / the 7-day trial to run both."
+        );
         await releaseLease(ctx, "slack");
         await nap(5_000);
         continue;
@@ -988,13 +1418,34 @@ export function createApprovalBridges(ctx: GatewayContext, endpoints: BridgeEndp
             } catch {
               return;
             }
-            // Acknowledge first: Slack retries anything not acked within 3 seconds.
-            if (msg.envelope_id) ws.send(JSON.stringify({ envelope_id: msg.envelope_id }));
+            const payload = msg.payload as SlackInteractive | undefined;
+            const envelopeId = msg.envelope_id;
+            // A modal submission is answered IN its ack (errors keep the modal open), so its ack
+            // waits for the checks: at most SLACK_ACK_DEADLINE_MS, inside Slack's 3-second window.
+            if (msg.type === "interactive" && payload?.type === "view_submission" && payload.view?.callback_id === SLACK_EDIT_CALLBACK_ID && envelopeId) {
+              let acked = false;
+              const ack = (response: unknown): boolean => {
+                if (acked) return false;
+                acked = true;
+                clearTimeout(deadline);
+                ws.send(JSON.stringify(response ? { envelope_id: envelopeId, payload: response } : { envelope_id: envelopeId }));
+                return true;
+              };
+              const deadline = setTimeout(
+                () => ack({ response_action: "errors", errors: { [SLACK_EDIT_BLOCK_ID]: "Mont took too long to check this edit; nothing was changed. Submit again." } }),
+                SLACK_ACK_DEADLINE_MS
+              );
+              void handleSlackViewSubmission(ctx.settings.get().notifications.slack, payload, ack)
+                .catch((err: unknown) => console.error("Slack Edit & Approve handling failed:", err))
+                .finally(() => ack({ response_action: "errors", errors: { [SLACK_EDIT_BLOCK_ID]: "This edit could not be processed; nothing was changed." } }));
+              return;
+            }
+            // Everything else: acknowledge first. Slack retries anything not acked within 3 seconds.
+            if (envelopeId) ws.send(JSON.stringify({ envelope_id: envelopeId }));
             if (msg.type === "disconnect") {
               ws.close();
               return;
             }
-            const payload = msg.payload as SlackBlockActions | undefined;
             if (msg.type === "interactive" && payload?.type === "block_actions") {
               void handleSlackAction(ctx.settings.get().notifications.slack, payload).catch((err: unknown) => console.error("Slack button handling failed:", err));
             }

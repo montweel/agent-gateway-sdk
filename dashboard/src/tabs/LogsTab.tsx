@@ -297,7 +297,7 @@ export function LogsTab({
       {error && <ErrorBanner message={error} onDismiss={() => setError(null)} />}
       {notice && <SuccessBanner message={notice} onDismiss={() => setNotice(null)} />}
 
-      <LedgerVerifyBadge />
+      <LedgerVerifyBadge isPro={isPro} onOpenLicense={onOpenLicense} />
 
       <div className="mb-5 rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
         <div className="mb-3 flex items-center justify-between">

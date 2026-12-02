@@ -55,6 +55,8 @@ function parseCallbackDecision(value) {
 // inside Telegram's 64-byte callback_data limit. Bound to the exact queued row.
 // ---------------------------------------------------------------------------
 const BUTTON_MAC_CHARS = 22;
+const LETTER = { APPROVE: "A", REJECT: "R", EDIT: "E" };
+const FROM_LETTER = { A: "APPROVE", R: "REJECT", E: "EDIT" };
 function buttonMac(secret, id, decision, queuedAt) {
     return crypto_1.default
         .createHmac("sha256", Buffer.from(secret, "hex"))
@@ -63,19 +65,19 @@ function buttonMac(secret, id, decision, queuedAt) {
         .slice(0, BUTTON_MAC_CHARS);
 }
 function signButtonToken(secret, id, decision, queuedAt) {
-    return `mont:${decision === "APPROVE" ? "A" : "R"}:${id}:${buttonMac(secret, id, decision, queuedAt)}`;
+    return `mont:${LETTER[decision]}:${id}:${buttonMac(secret, id, decision, queuedAt)}`;
 }
 /** Parses a token without trusting it. Verify with verifyButtonToken once the row's queuedAt is known. */
 function parseButtonToken(token) {
     if (typeof token !== "string")
         return null;
-    const m = /^mont:([AR]):(\d{1,10}):([A-Za-z0-9_-]{22})$/.exec(token);
+    const m = /^mont:([ARE]):(\d{1,10}):([A-Za-z0-9_-]{22})$/.exec(token);
     if (!m)
         return null;
     const id = Number(m[2]);
     if (!Number.isSafeInteger(id) || id < 1)
         return null;
-    return { id, decision: m[1] === "A" ? "APPROVE" : "REJECT", mac: m[3] };
+    return { id, decision: FROM_LETTER[m[1]], mac: m[3] };
 }
 function verifyButtonToken(secret, parsed, queuedAt) {
     const expected = Buffer.from(buttonMac(secret, parsed.id, parsed.decision, queuedAt));

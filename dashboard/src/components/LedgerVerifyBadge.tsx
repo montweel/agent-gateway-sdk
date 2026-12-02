@@ -4,17 +4,23 @@ import { api, errorMessage } from '../lib/api'
 import type { LedgerVerifyReport } from '../lib/types'
 import { formatTime } from '../lib/utils'
 import { Spinner } from './ui'
+import { ProBadge } from './LicenseCard'
 
 /**
  * "Verify Ledger Integrity": walks the SHA-256 hash chain over every audit row and proves that
  * nothing was edited, deleted or inserted by hand. Pro / Agency (the chain itself is always kept).
  */
-export function LedgerVerifyBadge() {
+export function LedgerVerifyBadge({ isPro, onOpenLicense }: { isPro?: boolean; onOpenLicense?: () => void } = {}) {
   const [busy, setBusy] = useState(false)
   const [report, setReport] = useState<LedgerVerifyReport | null>(null)
   const [error, setError] = useState<string | null>(null)
 
   async function verify() {
+    // Community: open the license / trial panel instead of a raw 402.
+    if (isPro === false && onOpenLicense) {
+      onOpenLicense()
+      return
+    }
     setBusy(true)
     setError(null)
     try {
@@ -77,10 +83,12 @@ export function LedgerVerifyBadge() {
         type="button"
         onClick={() => void verify()}
         disabled={busy}
+        title={isPro === false ? 'Hash-chain verification is a Mont Pro feature (7-day instant trial available). Click to activate.' : undefined}
         className="inline-flex shrink-0 items-center gap-2 rounded-lg bg-slate-900 px-3.5 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-slate-700 disabled:opacity-60"
       >
         {busy ? <Spinner /> : <Fingerprint className="h-4 w-4" aria-hidden="true" />}
         Verify Audit Ledger
+        {isPro === false && <ProBadge />}
       </button>
     </div>
   )

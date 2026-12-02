@@ -6,7 +6,8 @@ import { decryptPayload, encryptPayload } from "./crypto";
 import { evaluateRule } from "./policy";
 import { isTimeoutError, readCapped } from "./proxy";
 import { signWebhookBody } from "./notify";
-import { normalizePath, parseJsonObject } from "./utils";
+import { UPGRADE_URL, normalizePath, parseJsonObject } from "./utils";
+import { EDIT_APPROVE_REQUIRES_PRO_MESSAGE } from "./license";
 import { ownerAlive } from "./instance";
 import type { McpWaiter } from "./toolGuard";
 import { extractAmount } from "./guards";
@@ -55,6 +56,8 @@ export interface ApprovalEdits {
 export interface ApprovalService {
   expireStale(): Promise<void>;
   decide(id: number, decision: Decision, actorName: string, edits?: ApprovalEdits): Promise<ServiceResult>;
+  /** Dry run of decide(id, "APPROVE", _, edits): null = it would go ahead now, else the refusal. Never writes. */
+  previewEdit(id: number, edits: ApprovalEdits): Promise<ServiceResult | null>;
   revoke(id: number, options: RevokeOptions, actorName: string): Promise<ServiceResult>;
 }
 
@@ -78,6 +81,10 @@ const err = (status: number, error: string, message: string, extra: Record<strin
   status,
   body: { error, message, ...extra },
 });
+
+/** 403 for an Edit & Approve attempt without Pro / Agency / Trial. The pending approval is left untouched. */
+export const editRequiresPro = (): ServiceResult =>
+  err(403, "Forbidden", EDIT_APPROVE_REQUIRES_PRO_MESSAGE, { proRequired: true, feature: "payloadPatching", upgradeUrl: UPGRADE_URL });
 
 /**
  * The single answer for a decision that arrives after the action was already decided or expired:
@@ -381,7 +388,121 @@ export function createApprovalService(ctx: GatewayContext): ApprovalService {
     return alreadyTaken(fresh ?? { ...row, status: "EXPIRED" });
   }
 
+  /**
+   * Everything that must hold before an APPROVE / RETRY may run: lockdown, blocked caller, the
+   * stored request, the approver's edits, the rule re-evaluated against the payload that will run,
+   * and (for edits) the rule's hard spending budget. Shared by decide() and previewEdit(), so the
+   * chat Edit & Approve flows are checked exactly like the dashboard. `dryRun` never writes.
+   */
+  async function checkRelease(
+    row: PendingRow,
+    decision: Decision,
+    edits: ApprovalEdits | undefined,
+    dryRun: boolean
+  ): Promise<{ refused: ServiceResult } | { req: Prepared; parsedBody: unknown }> {
+    const id = row.id;
+    const refuse = (r: ServiceResult) => ({ refused: r });
+    // Lockdown (global or this client's) means nothing runs, including requests a human already looked at.
+    const ws = ctx.workspaces.get(wsIdOf(row));
+    if (effectiveMode(ctx, ws) === "lockdown") {
+      return refuse(err(409, "Conflict", "The gateway is in emergency lockdown, so nothing can be executed. Resume normal mode first, or reject the request."));
+    }
+    const from = decision === "APPROVE" ? "PENDING" : "FAILED";
+    if (row.status !== from) {
+      // Only RETRY of a PENDING action gets here (everything else was answered above).
+      return refuse(err(409, "Conflict", `Action ${id} is ${row.status}; only FAILED actions can be retried.`));
+    }
+
+    // A caller blocked after this request was queued can never have it executed.
+    const blocked = ctx.blocklist.match({ ip: row.caller_ip, agentKeyId: row.agent_key_id });
+    if (blocked) {
+      return refuse(err(409, "Conflict", `The caller of action ${id} has been blocked (${blocked.kind} ${blocked.label ?? blocked.value}). Reject it instead.`));
+    }
+
+    let orig: OriginalRequest;
+    try {
+      orig = original(row);
+    } catch (e) {
+      console.error(`Could not decrypt the stored request for action ${id}:`, e);
+      if (!dryRun) {
+        await db
+          .run("UPDATE pending_actions SET status = 'FAILED', response_preview = ? WHERE id = ?", [
+            "The stored request could not be decrypted (was config.json's replayEncryptionKey changed?). Reject it and ask the agent to send it again.",
+            id,
+          ])
+          .catch(() => undefined);
+      }
+      return refuse(
+        err(500, "Internal Server Error", "The stored request could not be decrypted. Reject it and have the agent send it again.", { id, status: "FAILED" })
+      );
+    }
+
+    let req: Prepared;
+    try {
+      req = prepare(row, orig, edits);
+    } catch (e) {
+      if (e instanceof PatchError) return refuse(err(400, "Bad Request", e.message));
+      throw e;
+    }
+
+    // The rule (or its payload policies) may have changed while the request waited. Re-check it now
+    // against the payload that will actually run (the edited one, if edited), so tightening a
+    // threshold also stops already-queued requests, and an edit can never exceed a hard BLOCK tier.
+    const rulePath = normalizePath(row.path.split("?")[0]);
+    const entry = ctx.workspaces.lookupEntry(wsIdOf(row), row.method, rulePath);
+    if (!entry) {
+      return refuse(err(409, "Conflict", `${row.method} ${rulePath} no longer has a rule (default deny), so this action cannot run. Reject it instead.`));
+    }
+    const parsedBody = req.body !== null ? parseOrUndefined(req.body) : undefined;
+    const verdict = evaluateRule(entry.rule, {
+      body: parsedBody,
+      query: row.kind === "mcp" ? {} : queryFromPath(req.path),
+      headers: row.kind === "mcp" ? {} : parseJsonObject(row.headers),
+    });
+    if (verdict.mode === "BLOCK") {
+      return refuse(
+        err(
+          409,
+          "Conflict",
+          req.edited
+            ? `The edited request is BLOCKED by the rule for ${row.method} ${rulePath} (${verdict.matched}). Change the edit, or reject it.`
+            : `The rule for ${row.method} ${rulePath} now BLOCKs this request (${verdict.matched}), so it cannot run. Reject it instead.`,
+          { blockedBy: "rule" }
+        )
+      );
+    }
+    // An approver's edit may not push spend past a hard (onExceed: BLOCK) budget. A human approving
+    // the request as queued is unchanged: that is what a REQUIRE_APPROVAL budget asks for.
+    if (req.edited && entry.rule.budget?.onExceed === "BLOCK") {
+      const callerId = row.agent_key_id !== null ? `key:${row.agent_key_id}` : `ip:${row.caller_ip ?? "unknown"}`;
+      const over = await ctx.guards.budgetExceededBy(scopedRuleKey(wsIdOf(row), entry.key), entry.rule, parsedBody, callerId);
+      if (over) {
+        return refuse(err(409, "Conflict", `The edited request exceeds the spending budget for ${row.method} ${rulePath}: ${over} Change the edit, or reject it.`, { blockedBy: "budget" }));
+      }
+    }
+    return { req, parsedBody };
+  }
+
+  /**
+   * Dry run of an Edit & Approve (no claim, no replay, no writes): null when decide() with the same
+   * edits would go ahead right now, else the refusal it would return. Lets Slack answer a modal
+   * submission inside its 3-second ack window.
+   */
+  async function previewEdit(id: number, edits: ApprovalEdits): Promise<ServiceResult | null> {
+    if (!ctx.license.current().features.payloadPatching) return editRequiresPro();
+    await expireStale();
+    const row = await db.get<PendingRow>("SELECT * FROM pending_actions WHERE id = ?", [id]);
+    if (!row) return err(404, "Not Found", `No pending action with id ${id}.`);
+    if (row.status !== "PENDING") return alreadyTaken(row);
+    const checked = await checkRelease(row, "APPROVE", edits, true);
+    return "refused" in checked ? checked.refused : null;
+  }
+
   async function decide(id: number, decision: Decision, actorName: string, edits?: ApprovalEdits): Promise<ServiceResult> {
+    // Edit & Approve is Pro / Agency / Trial. Checked first, fail-closed: a Community edit attempt
+    // never reads, claims or changes the row, whatever its state.
+    const wantsEdit = edits !== undefined && (edits.body !== undefined || edits.query !== undefined);
+    if (wantsEdit && !ctx.license.current().features.payloadPatching) return editRequiresPro();
     await expireStale();
     const row = await db.get<PendingRow>("SELECT * FROM pending_actions WHERE id = ?", [id]);
     if (!row) return err(404, "Not Found", `No pending action with id ${id}.`);
@@ -392,14 +513,7 @@ export function createApprovalService(ctx: GatewayContext): ApprovalService {
     // atomic UPDATE ... WHERE status = <expected>, so two simultaneous deciders cannot both win.
     const settled = row.status !== "PENDING" && row.status !== "FAILED"; // EXECUTING, APPROVED, REJECTED, EXPIRED
     if (settled || (decision === "APPROVE" && row.status === "FAILED")) return alreadyTaken(row);
-    const wantsEdit = edits !== undefined && (edits.body !== undefined || edits.query !== undefined);
     if (wantsEdit && decision !== "APPROVE") return err(400, "Bad Request", "Edits can only be sent with an APPROVE decision.");
-    if (wantsEdit && !ctx.license.current().features.payloadPatching) {
-      return err(402, "Payment Required", "Edit & Approve is a Mont Pro feature. Approve or reject the request as is, or activate a Pro / Agency key.", {
-        proRequired: true,
-        feature: "payloadPatching",
-      });
-    }
 
     // ---- Reject (a PENDING or FAILED action) ----
     if (decision === "REJECT") {
@@ -419,71 +533,10 @@ export function createApprovalService(ctx: GatewayContext): ApprovalService {
     }
 
     // ---- Approve (PENDING) or Retry (FAILED) ----
-    // Lockdown (global or this client's) means nothing runs, including requests a human already looked at.
-    const ws = ctx.workspaces.get(wsIdOf(row));
-    if (effectiveMode(ctx, ws) === "lockdown") {
-      return err(409, "Conflict", "The gateway is in emergency lockdown, so nothing can be executed. Resume normal mode first, or reject the request.");
-    }
     const from = decision === "APPROVE" ? "PENDING" : "FAILED";
-    if (row.status !== from) {
-      // Only RETRY of a PENDING action gets here (everything else was answered above).
-      return err(409, "Conflict", `Action ${id} is ${row.status}; only FAILED actions can be retried.`);
-    }
-
-    // A caller blocked after this request was queued can never have it executed.
-    const blocked = ctx.blocklist.match({ ip: row.caller_ip, agentKeyId: row.agent_key_id });
-    if (blocked) {
-      return err(409, "Conflict", `The caller of action ${id} has been blocked (${blocked.kind} ${blocked.label ?? blocked.value}). Reject it instead.`);
-    }
-
-    let orig: OriginalRequest;
-    try {
-      orig = original(row);
-    } catch (e) {
-      console.error(`Could not decrypt the stored request for action ${id}:`, e);
-      await db
-        .run("UPDATE pending_actions SET status = 'FAILED', response_preview = ? WHERE id = ?", [
-          "The stored request could not be decrypted (was config.json's replayEncryptionKey changed?). Reject it and ask the agent to send it again.",
-          id,
-        ])
-        .catch(() => undefined);
-      return err(500, "Internal Server Error", "The stored request could not be decrypted. Reject it and have the agent send it again.", {
-        id,
-        status: "FAILED",
-      });
-    }
-
-    let req: Prepared;
-    try {
-      req = prepare(row, orig, edits);
-    } catch (e) {
-      if (e instanceof PatchError) return err(400, "Bad Request", e.message);
-      throw e;
-    }
-
-    // The rule (or its payload policies) may have changed while the request waited. Re-check it now
-    // against the payload that will actually run (the edited one, if edited), so tightening a
-    // threshold also stops already-queued requests, and an edit can never exceed a hard BLOCK tier.
-    const rulePath = normalizePath(row.path.split("?")[0]);
-    const entry = ctx.workspaces.lookupEntry(wsIdOf(row), row.method, rulePath);
-    if (!entry) {
-      return err(409, "Conflict", `${row.method} ${rulePath} no longer has a rule (default deny), so this action cannot run. Reject it instead.`);
-    }
-    const parsedBody = req.body !== null ? parseOrUndefined(req.body) : undefined;
-    const verdict = evaluateRule(entry.rule, {
-      body: parsedBody,
-      query: row.kind === "mcp" ? {} : queryFromPath(req.path),
-      headers: row.kind === "mcp" ? {} : parseJsonObject(row.headers),
-    });
-    if (verdict.mode === "BLOCK") {
-      return err(
-        409,
-        "Conflict",
-        req.edited
-          ? `The edited request is BLOCKED by the rule for ${row.method} ${rulePath} (${verdict.matched}). Change the edit, or reject it.`
-          : `The rule for ${row.method} ${rulePath} now BLOCKs this request (${verdict.matched}), so it cannot run. Reject it instead.`
-      );
-    }
+    const checked = await checkRelease(row, decision, edits, false);
+    if ("refused" in checked) return checked.refused;
+    const { req, parsedBody } = checked;
 
     // A held MCP call in this process is reserved BEFORE the DB claim, so its own DB poll
     // cannot also pick up the EXECUTING status and run the call a second time.
@@ -689,5 +742,5 @@ export function createApprovalService(ctx: GatewayContext): ApprovalService {
     };
   }
 
-  return { expireStale, decide, revoke };
+  return { expireStale, decide, previewEdit, revoke };
 }

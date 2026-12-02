@@ -72,6 +72,11 @@ export interface Guards {
   recordApproved(ruleKey: string, rule: Rule, body: unknown, actionId: number, callerId: string): Promise<void>;
   /** Budgets of one workspace, or of every workspace when omitted. */
   usage(workspaceId?: number | null): Promise<BudgetUsage[]>;
+  /**
+   * Read-only budget check (no lock, no ledger write): why `body` would push the rule's budget past
+   * its max, or null when it fits (or the rule has no budget). Fails closed on a missing amount.
+   */
+  budgetExceededBy(ruleKey: string, rule: Rule, body: unknown, callerId: string): Promise<string | null>;
 }
 
 /** Identity used for per-caller budgets: the agent key when there is one, else the IP bucket. */
@@ -270,5 +275,17 @@ export function createGuards(ctx: GatewayContext): Guards {
     return out;
   }
 
-  return { evaluate, recordApproved, usage };
+  async function budgetExceededBy(ruleKey: string, rule: Rule, body: unknown, callerId: string): Promise<string | null> {
+    const spec = rule.budget;
+    if (!spec) return null;
+    const amount = resolveField({ body, query: {}, headers: {} }, spec.field);
+    if (!amount.found || typeof amount.value !== "number" || !Number.isFinite(amount.value) || amount.value < 0) {
+      return `${spec.field} is missing or not a number, so the spending budget cannot be checked.`;
+    }
+    const used = await spent(ruleKey, spec, spec.per === "caller" ? callerId : null);
+    if (used + amount.value <= spec.max) return null;
+    return `${used} of ${spec.max} already used in the last ${spec.windowMinutes} minutes; this request adds ${amount.value}.`;
+  }
+
+  return { evaluate, recordApproved, usage, budgetExceededBy };
 }

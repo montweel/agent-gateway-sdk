@@ -166,7 +166,14 @@ export function Dashboard({ user, onSignOut }: { user: AuthUser; onSignOut: () =
           ) : (
             <>
               {tab === 'rules' && <RulesTab rulesApi={rulesApi} readOnly={readOnly} onEditPayload={openPayloadEditor} />}
-              {tab === 'approvals' && <ApprovalsTab approvalsApi={approvalsApi} readOnly={readOnly} />}
+              {tab === 'approvals' && (
+                <ApprovalsTab
+                  approvalsApi={approvalsApi}
+                  readOnly={readOnly}
+                  canEdit={licenseApi.license?.features ? licenseApi.license.features.payloadPatching : undefined}
+                  onOpenLicense={openLicense}
+                />
+              )}
               {tab === 'logs' && (
                 <LogsTab
                   key={JSON.stringify(logsFilter)}

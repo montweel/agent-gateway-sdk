@@ -68,7 +68,16 @@ export function parseCallbackDecision(value: unknown): CallbackDecision | null {
 // ---------------------------------------------------------------------------
 const BUTTON_MAC_CHARS = 22;
 
-function buttonMac(secret: string, id: number, decision: CallbackDecision, queuedAt: string): string {
+/**
+ * "EDIT" (letter E) opens the in-chat Edit & Approve flow. It never decides anything by itself: the
+ * edited payload goes through ApprovalService.decide like a dashboard edit. Its MAC differs from the
+ * APPROVE one, so an edit token can never be replayed as a plain approval (or the other way round).
+ */
+export type ButtonDecision = CallbackDecision | "EDIT";
+const LETTER: Record<ButtonDecision, string> = { APPROVE: "A", REJECT: "R", EDIT: "E" };
+const FROM_LETTER: Record<string, ButtonDecision> = { A: "APPROVE", R: "REJECT", E: "EDIT" };
+
+function buttonMac(secret: string, id: number, decision: ButtonDecision, queuedAt: string): string {
   return crypto
     .createHmac("sha256", Buffer.from(secret, "hex"))
     .update(`mont-button:v1:${id}:${decision}:${queuedAt}`, "utf8")
@@ -76,21 +85,21 @@ function buttonMac(secret: string, id: number, decision: CallbackDecision, queue
     .slice(0, BUTTON_MAC_CHARS);
 }
 
-export function signButtonToken(secret: string, id: number, decision: CallbackDecision, queuedAt: string): string {
-  return `mont:${decision === "APPROVE" ? "A" : "R"}:${id}:${buttonMac(secret, id, decision, queuedAt)}`;
+export function signButtonToken(secret: string, id: number, decision: ButtonDecision, queuedAt: string): string {
+  return `mont:${LETTER[decision]}:${id}:${buttonMac(secret, id, decision, queuedAt)}`;
 }
 
 /** Parses a token without trusting it. Verify with verifyButtonToken once the row's queuedAt is known. */
-export function parseButtonToken(token: unknown): { id: number; decision: CallbackDecision; mac: string } | null {
+export function parseButtonToken(token: unknown): { id: number; decision: ButtonDecision; mac: string } | null {
   if (typeof token !== "string") return null;
-  const m = /^mont:([AR]):(\d{1,10}):([A-Za-z0-9_-]{22})$/.exec(token);
+  const m = /^mont:([ARE]):(\d{1,10}):([A-Za-z0-9_-]{22})$/.exec(token);
   if (!m) return null;
   const id = Number(m[2]);
   if (!Number.isSafeInteger(id) || id < 1) return null;
-  return { id, decision: m[1] === "A" ? "APPROVE" : "REJECT", mac: m[3] };
+  return { id, decision: FROM_LETTER[m[1]], mac: m[3] };
 }
 
-export function verifyButtonToken(secret: string, parsed: { id: number; decision: CallbackDecision; mac: string }, queuedAt: string): boolean {
+export function verifyButtonToken(secret: string, parsed: { id: number; decision: ButtonDecision; mac: string }, queuedAt: string): boolean {
   const expected = Buffer.from(buttonMac(secret, parsed.id, parsed.decision, queuedAt));
   const supplied = Buffer.from(parsed.mac);
   return supplied.length === expected.length && crypto.timingSafeEqual(supplied, expected);

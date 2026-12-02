@@ -48,7 +48,7 @@ function statusBadge(l: LicenseStatus): { tone: Tone; label: string } {
 
 const FEATURE_LABELS: { key: keyof NonNullable<LicenseStatus['features']>; label: string }[] = [
   { key: 'multiWorkspace', label: 'Multiple client workspaces' },
-  { key: 'interactiveApprovals', label: 'Zero-tunnel Telegram / Slack buttons' },
+  { key: 'interactiveApprovals', label: 'Zero-tunnel Telegram / Slack Approve & Reject' },
   { key: 'payloadPatching', label: 'Edit & Approve (payload patching)' },
   { key: 'rollbackWebhooks', label: 'Compensating rollback webhooks' },
   { key: 'auditVerification', label: 'Tamper-evident ledger verification' },
@@ -76,7 +76,10 @@ export function PlanFeatures({ license }: { license: LicenseStatus }) {
           </span>
         )
       })}
-      <span className="sm:col-span-2 text-slate-500">Always included: local approvals, payload rules, budgets, PII redaction, CSV export, shadow mode.</span>
+      <span className="sm:col-span-2 text-slate-500">
+        Always included: local approvals, Telegram / Slack Approve &amp; Reject
+        {license.features?.maxPhoneApprovalChannels === 1 ? ' (1 channel)' : ''}, payload rules, budgets, PII redaction, CSV export, shadow mode.
+      </span>
     </div>
   )
 }

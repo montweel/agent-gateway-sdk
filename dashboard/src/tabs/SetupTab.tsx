@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { AlertCircle, Award, BellRing, Building2, CheckCircle2, Clock, EyeOff, Package, Plus, RotateCcw, ScanSearch, Send, Server, ShieldOff, SlidersHorizontal, Trash2, Undo2, Wand2 } from 'lucide-react'
 import type { LicenseApi } from '../hooks/useLicense'
-import { LicenseCard } from '../components/LicenseCard'
+import { AgencyBadge, LicenseCard, ProBadge } from '../components/LicenseCard'
 import { WorkspacesPanel } from '../components/WorkspacesPanel'
 import type { WorkspacesApi } from '../hooks/useWorkspaces'
 import { SecretInput } from '../components/SecretInput'
@@ -268,6 +268,7 @@ export function SetupTab({
 
   // Bridges, privacy
   const [bridges, setBridges] = useState<SetupResponse['bridges']>(undefined)
+  const [phonePlan, setPhonePlan] = useState<SetupResponse['phoneApprovals']>(undefined)
   const [savingPrivacy, setSavingPrivacy] = useState(false)
   const [savingHours, setSavingHours] = useState(false)
   const [sendingDigest, setSendingDigest] = useState(false)
@@ -281,6 +282,7 @@ export function SetupTab({
     setGatewayPort(data.gateway.gatewayPort)
     setSettings(data.settings)
     setBridges(data.bridges)
+    setPhonePlan(data.phoneApprovals)
     setWithinHours(data.withinBusinessHours)
   }, [])
 
@@ -471,7 +473,7 @@ export function SetupTab({
         icon={<Building2 className="h-5 w-5" aria-hidden="true" />}
         step="Agency"
         title="Client workspaces"
-        subtitle="Protect many client stores from one installation: each workspace has its own rules, budgets, upstream, emergency switch, approval chat and API key. Switch between them in the top bar."
+        subtitle="Pro / Agency: protect many client stores from one installation: each workspace has its own rules, budgets, upstream, emergency switch, approval chat and API key. Switch between them in the top bar."
       >
         <WorkspacesPanel workspacesApi={workspacesApi} readOnly={readOnly} />
       </Section>
@@ -527,6 +529,25 @@ export function SetupTab({
       >
         {settings && (
           <div className="space-y-5">
+            {phonePlan && phonePlan.maxChannels < 2 && (
+              <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs text-emerald-900">
+                <p>
+                  <span className="font-semibold">Included free on Community:</span> zero-tunnel Approve &amp; Reject buttons on{' '}
+                  <strong>one</strong> channel (a Telegram bot/chat <strong>or</strong> Slack Socket Mode) for your default workspace.
+                </p>
+                <p className="mt-1 flex flex-wrap items-center gap-1.5 text-emerald-800">
+                  <ProBadge /> Both channels at once and Edit &amp; Approve. <AgencyBadge /> Per-client chat / channel routing.
+                </p>
+                {settings.notifications.telegram.enabled &&
+                  settings.notifications.telegram.mode === 'polling' &&
+                  settings.notifications.slack.enabled &&
+                  settings.notifications.slack.mode === 'socket' && (
+                    <p className="mt-1 font-semibold text-amber-800">
+                      Telegram polling and Slack Socket Mode are both on: turn one off before saving, or activate Pro / the 7-day trial.
+                    </p>
+                  )}
+              </div>
+            )}
             <div className="grid gap-4 lg:grid-cols-3">
               {/* ---- Telegram ---- */}
               <div className="rounded-lg border border-slate-200 p-4">

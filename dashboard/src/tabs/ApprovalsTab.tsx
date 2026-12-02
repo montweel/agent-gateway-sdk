@@ -1,10 +1,12 @@
 import { useMemo, useState } from 'react'
 import axios from 'axios'
-import { AlertCircle, Bot, Check, MessageSquareQuote, PencilLine, Search, ShieldOff, X } from 'lucide-react'
+import { AlertCircle, Bot, Check, Lock, MessageSquareQuote, PencilLine, Search, ShieldOff, X } from 'lucide-react'
 import { api, errorMessage } from '../lib/api'
 import { APPROVALS_PAGE } from '../hooks/useApprovals'
 import type { ApprovalsApi } from '../hooks/useApprovals'
 import type { Approval, Decision, DecideResponse, RevokeResponse } from '../lib/types'
+import { isProRequired } from '../lib/types'
+import { ProBadge } from '../components/LicenseCard'
 import { formatTime, INPUT_CLASS, prettyJson, READ_ONLY_HINT } from '../lib/utils'
 import { HighRiskSummary, JsonInspector } from '../components/JsonInspector'
 import { RevokeModal } from '../components/RevokeModal'
@@ -77,7 +79,52 @@ function parseDraft(text: string, label: string, mustBeObject: boolean): { ok: t
   }
 }
 
-export function ApprovalsTab({ approvalsApi, readOnly }: { approvalsApi: ApprovalsApi; readOnly: boolean }) {
+/**
+ * Shown in place of the editor when Edit & Approve is not on this plan (Community). The request is not
+ * touched: Approve / Reject stay available right below it.
+ */
+function EditUpsell({ onOpenLicense, onClose }: { onOpenLicense?: () => void; onClose: () => void }) {
+  return (
+    <div role="dialog" aria-label="Edit & Approve is a Pro feature" className="mt-4 rounded-lg border border-indigo-300 bg-indigo-50 p-4">
+      <div className="flex items-start justify-between gap-3">
+        <p className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+          <Lock className="h-4 w-4 text-indigo-600" aria-hidden="true" /> Edit &amp; Approve <ProBadge />
+        </p>
+        <button type="button" onClick={onClose} aria-label="Close" className="text-slate-400 hover:text-slate-700">
+          <X className="h-4 w-4" aria-hidden="true" />
+        </button>
+      </div>
+      <p className="mt-1.5 text-xs text-slate-700">
+        Fix the payload before it runs: lower a hallucinated refund amount, correct an address or change a tool argument, then approve. The
+        rule is re-checked against your edit. Edit &amp; Approve needs Mont Pro, or the built-in 7-day instant trial (no card). On Community you
+        can still <strong>Approve</strong> or <strong>Reject</strong> this request as is, here or from Telegram / Slack.
+      </p>
+      {onOpenLicense && (
+        <button
+          type="button"
+          onClick={onOpenLicense}
+          className="mt-3 inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white shadow-sm hover:bg-indigo-500"
+        >
+          Start the 7-day trial / activate a key
+        </button>
+      )}
+    </div>
+  )
+}
+
+export function ApprovalsTab({
+  approvalsApi,
+  readOnly,
+  canEdit,
+  onOpenLicense,
+}: {
+  approvalsApi: ApprovalsApi
+  readOnly: boolean
+  /** Edit & Approve is on this plan. undefined = not known yet: let the server decide. */
+  canEdit?: boolean
+  onOpenLicense?: () => void
+}) {
+  const [editUpsell, setEditUpsell] = useState<number | null>(null)
   const { approvals, counts, query, setQuery, loading, error, reload } = approvalsApi
   const filter = query.status
   // The ID box keeps what was typed (e.g. "#73"); the query holds the parsed number.
@@ -97,6 +144,10 @@ export function ApprovalsTab({ approvalsApi, readOnly }: { approvalsApi: Approva
   const [edits, setEdits] = useState<Record<number, EditDraft | undefined>>({})
 
   function startEdit(a: Approval) {
+    if (canEdit === false) {
+      setEditUpsell(a.id)
+      return
+    }
     setEdits((prev) => ({
       ...prev,
       [a.id]: { body: prettyJson(a.body) ?? '', query: a.kind === 'mcp' ? '' : (prettyJson(a.query_json ?? null) ?? '{}'), error: null },
@@ -141,6 +192,12 @@ export function ApprovalsTab({ approvalsApi, readOnly }: { approvalsApi: Approva
       }
       return true
     } catch (err) {
+      // The plan changed under us (e.g. the trial ended): show the Edit & Approve prompt, not a raw 403.
+      if (edit && axios.isAxiosError(err) && isProRequired(err.response?.data)) {
+        setEdits((prev) => ({ ...prev, [id]: undefined }))
+        setEditUpsell(id)
+        return false
+      }
       let message = errorMessage(err)
       const status = axios.isAxiosError(err) ? err.response?.status : undefined
       if (status === 409 || status === 410) {
@@ -379,6 +436,8 @@ export function ApprovalsTab({ approvalsApi, readOnly }: { approvalsApi: Approva
                   </div>
                 )}
 
+                {isPending && editUpsell === a.id && <EditUpsell onOpenLicense={onOpenLicense} onClose={() => setEditUpsell(null)} />}
+
                 {a.response_preview && (
                   <div className="mt-4">
                     <p className="mb-1.5 text-xs font-semibold uppercase tracking-wider text-slate-500">Response preview</p>
@@ -436,11 +495,18 @@ export function ApprovalsTab({ approvalsApi, readOnly }: { approvalsApi: Approva
                         <button
                           onClick={() => startEdit(a)}
                           disabled={action !== undefined || readOnly}
-                          title={readOnly ? READ_ONLY_HINT : 'Change the payload (e.g. lower a refund amount) before it runs (Mont Pro)'}
+                          title={
+                            readOnly
+                              ? READ_ONLY_HINT
+                              : canEdit === false
+                                ? 'Edit & Approve is a Mont Pro feature (7-day instant trial available). Click to learn more.'
+                                : 'Change the payload (e.g. lower a refund amount) before it runs'
+                          }
                           className="inline-flex items-center gap-2 rounded-lg border border-indigo-200 bg-white px-4 py-2 text-sm font-semibold text-indigo-700 shadow-sm transition hover:bg-indigo-50 disabled:cursor-not-allowed disabled:opacity-60"
                         >
                           <PencilLine className="h-4 w-4" aria-hidden="true" />
                           Edit &amp; Approve
+                          {canEdit === false && <ProBadge />}
                         </button>
                       )}
                       <button

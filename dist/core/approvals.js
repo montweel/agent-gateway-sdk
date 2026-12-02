@@ -1,5 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.editRequiresPro = void 0;
 exports.approverLabel = approverLabel;
 exports.createApprovalService = createApprovalService;
 const constants_1 = require("./constants");
@@ -8,6 +9,7 @@ const policy_1 = require("./policy");
 const proxy_1 = require("./proxy");
 const notify_1 = require("./notify");
 const utils_1 = require("./utils");
+const license_1 = require("./license");
 const instance_1 = require("./instance");
 const guards_1 = require("./guards");
 const workspaces_1 = require("./workspaces");
@@ -39,6 +41,9 @@ const err = (status, error, message, extra = {}) => ({
     status,
     body: { error, message, ...extra },
 });
+/** 403 for an Edit & Approve attempt without Pro / Agency / Trial. The pending approval is left untouched. */
+const editRequiresPro = () => err(403, "Forbidden", license_1.EDIT_APPROVE_REQUIRES_PRO_MESSAGE, { proRequired: true, feature: "payloadPatching", upgradeUrl: utils_1.UPGRADE_URL });
+exports.editRequiresPro = editRequiresPro;
 /**
  * The single answer for a decision that arrives after the action was already decided or expired:
  * a second tap in Telegram / Slack, the dashboard and a phone deciding at the same moment, or a
@@ -309,7 +314,108 @@ function createApprovalService(ctx) {
         const fresh = await db.get("SELECT id, status, decided_by FROM pending_actions WHERE id = ?", [row.id]);
         return alreadyTaken(fresh ?? { ...row, status: "EXPIRED" });
     }
+    /**
+     * Everything that must hold before an APPROVE / RETRY may run: lockdown, blocked caller, the
+     * stored request, the approver's edits, the rule re-evaluated against the payload that will run,
+     * and (for edits) the rule's hard spending budget. Shared by decide() and previewEdit(), so the
+     * chat Edit & Approve flows are checked exactly like the dashboard. `dryRun` never writes.
+     */
+    async function checkRelease(row, decision, edits, dryRun) {
+        const id = row.id;
+        const refuse = (r) => ({ refused: r });
+        // Lockdown (global or this client's) means nothing runs, including requests a human already looked at.
+        const ws = ctx.workspaces.get(wsIdOf(row));
+        if ((0, operatingMode_1.effectiveMode)(ctx, ws) === "lockdown") {
+            return refuse(err(409, "Conflict", "The gateway is in emergency lockdown, so nothing can be executed. Resume normal mode first, or reject the request."));
+        }
+        const from = decision === "APPROVE" ? "PENDING" : "FAILED";
+        if (row.status !== from) {
+            // Only RETRY of a PENDING action gets here (everything else was answered above).
+            return refuse(err(409, "Conflict", `Action ${id} is ${row.status}; only FAILED actions can be retried.`));
+        }
+        // A caller blocked after this request was queued can never have it executed.
+        const blocked = ctx.blocklist.match({ ip: row.caller_ip, agentKeyId: row.agent_key_id });
+        if (blocked) {
+            return refuse(err(409, "Conflict", `The caller of action ${id} has been blocked (${blocked.kind} ${blocked.label ?? blocked.value}). Reject it instead.`));
+        }
+        let orig;
+        try {
+            orig = original(row);
+        }
+        catch (e) {
+            console.error(`Could not decrypt the stored request for action ${id}:`, e);
+            if (!dryRun) {
+                await db
+                    .run("UPDATE pending_actions SET status = 'FAILED', response_preview = ? WHERE id = ?", [
+                    "The stored request could not be decrypted (was config.json's replayEncryptionKey changed?). Reject it and ask the agent to send it again.",
+                    id,
+                ])
+                    .catch(() => undefined);
+            }
+            return refuse(err(500, "Internal Server Error", "The stored request could not be decrypted. Reject it and have the agent send it again.", { id, status: "FAILED" }));
+        }
+        let req;
+        try {
+            req = prepare(row, orig, edits);
+        }
+        catch (e) {
+            if (e instanceof payloadPatch_1.PatchError)
+                return refuse(err(400, "Bad Request", e.message));
+            throw e;
+        }
+        // The rule (or its payload policies) may have changed while the request waited. Re-check it now
+        // against the payload that will actually run (the edited one, if edited), so tightening a
+        // threshold also stops already-queued requests, and an edit can never exceed a hard BLOCK tier.
+        const rulePath = (0, utils_1.normalizePath)(row.path.split("?")[0]);
+        const entry = ctx.workspaces.lookupEntry(wsIdOf(row), row.method, rulePath);
+        if (!entry) {
+            return refuse(err(409, "Conflict", `${row.method} ${rulePath} no longer has a rule (default deny), so this action cannot run. Reject it instead.`));
+        }
+        const parsedBody = req.body !== null ? parseOrUndefined(req.body) : undefined;
+        const verdict = (0, policy_1.evaluateRule)(entry.rule, {
+            body: parsedBody,
+            query: row.kind === "mcp" ? {} : queryFromPath(req.path),
+            headers: row.kind === "mcp" ? {} : (0, utils_1.parseJsonObject)(row.headers),
+        });
+        if (verdict.mode === "BLOCK") {
+            return refuse(err(409, "Conflict", req.edited
+                ? `The edited request is BLOCKED by the rule for ${row.method} ${rulePath} (${verdict.matched}). Change the edit, or reject it.`
+                : `The rule for ${row.method} ${rulePath} now BLOCKs this request (${verdict.matched}), so it cannot run. Reject it instead.`, { blockedBy: "rule" }));
+        }
+        // An approver's edit may not push spend past a hard (onExceed: BLOCK) budget. A human approving
+        // the request as queued is unchanged: that is what a REQUIRE_APPROVAL budget asks for.
+        if (req.edited && entry.rule.budget?.onExceed === "BLOCK") {
+            const callerId = row.agent_key_id !== null ? `key:${row.agent_key_id}` : `ip:${row.caller_ip ?? "unknown"}`;
+            const over = await ctx.guards.budgetExceededBy((0, workspaces_1.scopedRuleKey)(wsIdOf(row), entry.key), entry.rule, parsedBody, callerId);
+            if (over) {
+                return refuse(err(409, "Conflict", `The edited request exceeds the spending budget for ${row.method} ${rulePath}: ${over} Change the edit, or reject it.`, { blockedBy: "budget" }));
+            }
+        }
+        return { req, parsedBody };
+    }
+    /**
+     * Dry run of an Edit & Approve (no claim, no replay, no writes): null when decide() with the same
+     * edits would go ahead right now, else the refusal it would return. Lets Slack answer a modal
+     * submission inside its 3-second ack window.
+     */
+    async function previewEdit(id, edits) {
+        if (!ctx.license.current().features.payloadPatching)
+            return (0, exports.editRequiresPro)();
+        await expireStale();
+        const row = await db.get("SELECT * FROM pending_actions WHERE id = ?", [id]);
+        if (!row)
+            return err(404, "Not Found", `No pending action with id ${id}.`);
+        if (row.status !== "PENDING")
+            return alreadyTaken(row);
+        const checked = await checkRelease(row, "APPROVE", edits, true);
+        return "refused" in checked ? checked.refused : null;
+    }
     async function decide(id, decision, actorName, edits) {
+        // Edit & Approve is Pro / Agency / Trial. Checked first, fail-closed: a Community edit attempt
+        // never reads, claims or changes the row, whatever its state.
+        const wantsEdit = edits !== undefined && (edits.body !== undefined || edits.query !== undefined);
+        if (wantsEdit && !ctx.license.current().features.payloadPatching)
+            return (0, exports.editRequiresPro)();
         await expireStale();
         const row = await db.get("SELECT * FROM pending_actions WHERE id = ?", [id]);
         if (!row)
@@ -322,15 +428,8 @@ function createApprovalService(ctx) {
         const settled = row.status !== "PENDING" && row.status !== "FAILED"; // EXECUTING, APPROVED, REJECTED, EXPIRED
         if (settled || (decision === "APPROVE" && row.status === "FAILED"))
             return alreadyTaken(row);
-        const wantsEdit = edits !== undefined && (edits.body !== undefined || edits.query !== undefined);
         if (wantsEdit && decision !== "APPROVE")
             return err(400, "Bad Request", "Edits can only be sent with an APPROVE decision.");
-        if (wantsEdit && !ctx.license.current().features.payloadPatching) {
-            return err(402, "Payment Required", "Edit & Approve is a Mont Pro feature. Approve or reject the request as is, or activate a Pro / Agency key.", {
-                proRequired: true,
-                feature: "payloadPatching",
-            });
-        }
         // ---- Reject (a PENDING or FAILED action) ----
         if (decision === "REJECT") {
             const result = await db.run("UPDATE pending_actions SET status = 'REJECTED', decided_by = ?, encrypted_payload = NULL, patch_encrypted = NULL WHERE id = ? AND status = ?", [actorName, id, row.status]);
@@ -345,66 +444,11 @@ function createApprovalService(ctx) {
             return err(409, "Conflict", `Action ${id} is an MCP tool call; the agent already received the failure. Ask it to call the tool again.`);
         }
         // ---- Approve (PENDING) or Retry (FAILED) ----
-        // Lockdown (global or this client's) means nothing runs, including requests a human already looked at.
-        const ws = ctx.workspaces.get(wsIdOf(row));
-        if ((0, operatingMode_1.effectiveMode)(ctx, ws) === "lockdown") {
-            return err(409, "Conflict", "The gateway is in emergency lockdown, so nothing can be executed. Resume normal mode first, or reject the request.");
-        }
         const from = decision === "APPROVE" ? "PENDING" : "FAILED";
-        if (row.status !== from) {
-            // Only RETRY of a PENDING action gets here (everything else was answered above).
-            return err(409, "Conflict", `Action ${id} is ${row.status}; only FAILED actions can be retried.`);
-        }
-        // A caller blocked after this request was queued can never have it executed.
-        const blocked = ctx.blocklist.match({ ip: row.caller_ip, agentKeyId: row.agent_key_id });
-        if (blocked) {
-            return err(409, "Conflict", `The caller of action ${id} has been blocked (${blocked.kind} ${blocked.label ?? blocked.value}). Reject it instead.`);
-        }
-        let orig;
-        try {
-            orig = original(row);
-        }
-        catch (e) {
-            console.error(`Could not decrypt the stored request for action ${id}:`, e);
-            await db
-                .run("UPDATE pending_actions SET status = 'FAILED', response_preview = ? WHERE id = ?", [
-                "The stored request could not be decrypted (was config.json's replayEncryptionKey changed?). Reject it and ask the agent to send it again.",
-                id,
-            ])
-                .catch(() => undefined);
-            return err(500, "Internal Server Error", "The stored request could not be decrypted. Reject it and have the agent send it again.", {
-                id,
-                status: "FAILED",
-            });
-        }
-        let req;
-        try {
-            req = prepare(row, orig, edits);
-        }
-        catch (e) {
-            if (e instanceof payloadPatch_1.PatchError)
-                return err(400, "Bad Request", e.message);
-            throw e;
-        }
-        // The rule (or its payload policies) may have changed while the request waited. Re-check it now
-        // against the payload that will actually run (the edited one, if edited), so tightening a
-        // threshold also stops already-queued requests, and an edit can never exceed a hard BLOCK tier.
-        const rulePath = (0, utils_1.normalizePath)(row.path.split("?")[0]);
-        const entry = ctx.workspaces.lookupEntry(wsIdOf(row), row.method, rulePath);
-        if (!entry) {
-            return err(409, "Conflict", `${row.method} ${rulePath} no longer has a rule (default deny), so this action cannot run. Reject it instead.`);
-        }
-        const parsedBody = req.body !== null ? parseOrUndefined(req.body) : undefined;
-        const verdict = (0, policy_1.evaluateRule)(entry.rule, {
-            body: parsedBody,
-            query: row.kind === "mcp" ? {} : queryFromPath(req.path),
-            headers: row.kind === "mcp" ? {} : (0, utils_1.parseJsonObject)(row.headers),
-        });
-        if (verdict.mode === "BLOCK") {
-            return err(409, "Conflict", req.edited
-                ? `The edited request is BLOCKED by the rule for ${row.method} ${rulePath} (${verdict.matched}). Change the edit, or reject it.`
-                : `The rule for ${row.method} ${rulePath} now BLOCKs this request (${verdict.matched}), so it cannot run. Reject it instead.`);
-        }
+        const checked = await checkRelease(row, decision, edits, false);
+        if ("refused" in checked)
+            return checked.refused;
+        const { req, parsedBody } = checked;
         // A held MCP call in this process is reserved BEFORE the DB claim, so its own DB poll
         // cannot also pick up the EXECUTING status and run the call a second time.
         const localWaiter = row.kind === "mcp" ? ctx.mcpWaiters.get(id) : undefined;
@@ -596,5 +640,5 @@ function createApprovalService(ctx) {
             },
         };
     }
-    return { expireStale, decide, revoke };
+    return { expireStale, decide, previewEdit, revoke };
 }

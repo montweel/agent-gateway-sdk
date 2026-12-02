@@ -223,5 +223,18 @@ function createGuards(ctx) {
         }
         return out;
     }
-    return { evaluate, recordApproved, usage };
+    async function budgetExceededBy(ruleKey, rule, body, callerId) {
+        const spec = rule.budget;
+        if (!spec)
+            return null;
+        const amount = (0, policy_2.resolveField)({ body, query: {}, headers: {} }, spec.field);
+        if (!amount.found || typeof amount.value !== "number" || !Number.isFinite(amount.value) || amount.value < 0) {
+            return `${spec.field} is missing or not a number, so the spending budget cannot be checked.`;
+        }
+        const used = await spent(ruleKey, spec, spec.per === "caller" ? callerId : null);
+        if (used + amount.value <= spec.max)
+            return null;
+        return `${used} of ${spec.max} already used in the last ${spec.windowMinutes} minutes; this request adds ${amount.value}.`;
+    }
+    return { evaluate, recordApproved, usage, budgetExceededBy };
 }

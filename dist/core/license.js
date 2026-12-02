@@ -3,7 +3,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.MAX_LICENSED_WORKSPACES = exports.AGENCY_DEFAULT_MAX_WORKSPACES = exports.PRO_DEFAULT_MAX_WORKSPACES = exports.COMMUNITY_MAX_WORKSPACES = exports.LICENSE_TIERS = exports.MONT_LICENSE_PORTAL_URL = void 0;
+exports.EDIT_APPROVE_REQUIRES_PRO_MESSAGE = exports.PAID_MAX_PHONE_APPROVAL_CHANNELS = exports.COMMUNITY_MAX_PHONE_APPROVAL_CHANNELS = exports.MAX_LICENSED_WORKSPACES = exports.AGENCY_DEFAULT_MAX_WORKSPACES = exports.PRO_DEFAULT_MAX_WORKSPACES = exports.COMMUNITY_MAX_WORKSPACES = exports.LICENSE_TIERS = exports.MONT_LICENSE_PORTAL_URL = void 0;
 exports.featuresFor = featuresFor;
 exports.verifyLicenseKey = verifyLicenseKey;
 exports.signLicenseV2 = signLicenseV2;
@@ -24,7 +24,8 @@ const installAnchor_1 = require("./installAnchor");
  *
  * Resolution order: a signed key (host option, then MONT_LICENSE_KEY env, then the one activated
  * in the dashboard), then the free 7-day trial that starts on first boot. COMMUNITY is the
- * fallback; it never gates the proxy itself, only the Pro / Agency extras (see LicenseFeatures).
+ * fallback; it never gates the proxy itself or basic phone Approve / Reject, only the Pro / Agency
+ * extras (see LicenseFeatures).
  */
 /**
  * Public half of the Ed25519 signing key (base64url SPKI DER). MONT_PUBLIC_KEY overrides it for testing.
@@ -58,12 +59,19 @@ exports.COMMUNITY_MAX_WORKSPACES = 1;
 exports.PRO_DEFAULT_MAX_WORKSPACES = 3;
 exports.AGENCY_DEFAULT_MAX_WORKSPACES = 25;
 exports.MAX_LICENSED_WORKSPACES = 10000;
+/** Zero-tunnel phone-approval connections: Community gets one (Telegram polling OR Slack Socket Mode). */
+exports.COMMUNITY_MAX_PHONE_APPROVAL_CHANNELS = 1;
+exports.PAID_MAX_PHONE_APPROVAL_CHANNELS = 2;
+/** Shown wherever Edit & Approve is refused (API 403, chat callbacks). */
+exports.EDIT_APPROVE_REQUIRES_PRO_MESSAGE = "Edit & Approve requires a Mont Pro license (or the built-in 7-day instant trial). On Community you can still Approve or Reject the request as is.";
 function featuresFor(tier, maxWorkspaces) {
     const paid = tier !== "COMMUNITY";
     const agency = tier === "AGENCY";
     return {
         multiWorkspace: paid && maxWorkspaces > 1,
-        interactiveApprovals: paid,
+        // Basic phone approvals are free on every tier; only the channel count differs.
+        interactiveApprovals: true,
+        maxPhoneApprovalChannels: paid ? exports.PAID_MAX_PHONE_APPROVAL_CHANNELS : exports.COMMUNITY_MAX_PHONE_APPROVAL_CHANNELS,
         rollbackWebhooks: paid,
         payloadPatching: paid,
         auditVerification: paid,

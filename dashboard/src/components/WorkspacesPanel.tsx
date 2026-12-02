@@ -6,7 +6,7 @@ import type { ProRequiredResponse, Workspace } from '../lib/types'
 import { INPUT_CLASS, READ_ONLY_HINT } from '../lib/utils'
 import type { WorkspacesApi } from '../hooks/useWorkspaces'
 import { ErrorBanner, ProCallout, Spinner, SuccessBanner } from './ui'
-import { AgencyBadge } from './LicenseCard'
+import { AgencyBadge, ProBadge } from './LicenseCard'
 
 const ROUTING_LOCKED_HINT = 'Per-client Telegram / Slack routing needs a Mont Agency key. Approvals go to your main chat / channel.'
 
@@ -285,7 +285,14 @@ export function WorkspacesPanel({ workspacesApi, readOnly }: { workspacesApi: Wo
       </ul>
 
       <form onSubmit={create} className="rounded-lg border border-dashed border-slate-300 p-4">
-        <p className="text-sm font-semibold text-slate-900">Add a client workspace</p>
+        <p className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+          Add a client workspace
+          {license && !license.multiWorkspace && (
+            <span className="inline-flex items-center gap-1" title="Extra workspaces: 3 on Pro, 25 on Agency">
+              <ProBadge /> <AgencyBadge />
+            </span>
+          )}
+        </p>
         <div className="mt-3 grid gap-3 md:grid-cols-3">
           <input className={INPUT_CLASS} placeholder="Client name, e.g. Acme Outfitters" value={form.name} disabled={readOnly} onChange={(e) => setForm({ ...form, name: e.target.value })} />
           <input className={`${INPUT_CLASS} font-mono`} placeholder="slug (optional)" value={form.slug} disabled={readOnly} onChange={(e) => setForm({ ...form, slug: e.target.value })} />

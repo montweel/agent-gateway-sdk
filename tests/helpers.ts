@@ -263,6 +263,78 @@ export function attachWebSocketServer(server: http.Server, wsPath: string, onCon
 }
 
 // ---------------------------------------------------------------------------
+// Fake Slack Web API + Socket Mode (apps.connections.open, chat.*, views.open)
+// ---------------------------------------------------------------------------
+export interface FakeSlack {
+  base: string;
+  posted: Array<Record<string, any>>;
+  updated: Array<Record<string, any>>;
+  ephemeral: Array<Record<string, any>>;
+  /** views.open calls (the modal definitions). */
+  views: Array<Record<string, any>>;
+  connection(): WsConnection | null;
+  /** Sends a Socket Mode envelope; returns its envelope_id. */
+  send(type: string, payload: Record<string, any>): string;
+  /** The gateway's ack for an envelope (parsed), once it arrived. */
+  ack(envelopeId: string): Record<string, any> | undefined;
+}
+
+export async function fakeSlack(): Promise<FakeSlack> {
+  const posted: Array<Record<string, any>> = [];
+  const updated: Array<Record<string, any>> = [];
+  const ephemeral: Array<Record<string, any>> = [];
+  const views: Array<Record<string, any>> = [];
+  let conn: WsConnection | null = null;
+  let n = 0;
+  const app = express();
+  app.use(express.json());
+  const server = http.createServer(app);
+  const port = await listen(server);
+  onCleanup(() => closeServer(server));
+  app.post("/apps.connections.open", (_req: Request, res: Response) => res.json({ ok: true, url: `ws://127.0.0.1:${port}/socket` }));
+  app.post("/chat.postMessage", (req: Request, res: Response) => {
+    posted.push(req.body);
+    res.json({ ok: true, ts: `1700000000.00${posted.length}`, channel: req.body.channel });
+  });
+  app.post("/chat.update", (req: Request, res: Response) => {
+    updated.push(req.body);
+    res.json({ ok: true });
+  });
+  app.post("/chat.postEphemeral", (req: Request, res: Response) => {
+    ephemeral.push(req.body);
+    res.json({ ok: true });
+  });
+  app.post("/views.open", (req: Request, res: Response) => {
+    views.push(req.body);
+    res.json(req.body.trigger_id ? { ok: true, view: { id: `V${views.length}` } } : { ok: false, error: "invalid_trigger_id" });
+  });
+  attachWebSocketServer(server, "/socket", (c) => {
+    conn = c;
+    c.send(JSON.stringify({ type: "hello" }));
+  });
+  return {
+    base: `http://127.0.0.1:${port}`,
+    posted,
+    updated,
+    ephemeral,
+    views,
+    connection: () => conn,
+    send(type, payload) {
+      const envelopeId = `env-${++n}`;
+      conn!.send(JSON.stringify({ envelope_id: envelopeId, type, payload }));
+      return envelopeId;
+    },
+    ack(envelopeId) {
+      for (const raw of conn?.received ?? []) {
+        const m = JSON.parse(raw) as Record<string, any>;
+        if (m.envelope_id === envelopeId) return m;
+      }
+      return undefined;
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Fake Telegram Bot API (getUpdates long-poll + sendMessage etc.)
 // ---------------------------------------------------------------------------
 export interface FakeTelegram {

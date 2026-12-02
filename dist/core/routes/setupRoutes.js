@@ -8,6 +8,7 @@ const settingsStore_1 = require("../settingsStore");
 const operatingMode_1 = require("../operatingMode");
 const responseGuard_1 = require("../responseGuard");
 const scope_1 = require("./scope");
+const notify_1 = require("../notify");
 const secretMask_1 = require("../secretMask");
 /**
  * No-Code Setup wizard API.
@@ -108,6 +109,11 @@ function registerSetupRoutes(router, ctx) {
             bridges: ctx.bridges.status(),
             emergency: ctx.emergency.current(),
             withinBusinessHours: (0, operatingMode_1.isWithinBusinessHours)(settings.peek().schedule, settings.peek().timezone),
+            // What the phone-approval section may offer on this plan (Approve / Reject is every tier).
+            phoneApprovals: (() => {
+                const l = ctx.license.current();
+                return { tier: l.tier, maxChannels: l.features.maxPhoneApprovalChannels, editAndApprove: l.features.payloadPatching };
+            })(),
         };
     }
     /**
@@ -434,8 +440,18 @@ function registerSetupRoutes(router, ctx) {
             warnings.push("No approver ids are set, so anyone in the chat / channel can approve. Add your user id to restrict it.");
         }
         const features = ctx.license.current().features;
-        if (!features.interactiveApprovals && ((tgs.enabled && tgs.mode === "polling") || (sl.enabled && sl.mode === "socket"))) {
-            warnings.push("Zero-tunnel Telegram polling / Slack Socket Mode buttons need a Mont Pro or Agency license. Notifications are still sent; approve in the dashboard (or via signed links when a Public URL is set).");
+        // Basic phone approvals are on every tier; Community runs ONE zero-tunnel connection
+        // (Telegram polling bot/chat OR Slack Socket Mode). Enforced when the request changes notifications;
+        // an older over-limit config (e.g. from an ended trial) only warns, so unrelated saves still work.
+        const zeroTunnel = (0, notify_1.zeroTunnelChannelCount)(next.notifications);
+        if (zeroTunnel > features.maxPhoneApprovalChannels) {
+            const limitMessage = `Your plan includes ${features.maxPhoneApprovalChannels} zero-tunnel approval channel: Telegram polling OR Slack Socket Mode. ` +
+                "Turn one off, or activate Mont Pro (or the 7-day instant trial) to run both.";
+            if (n !== undefined) {
+                (0, scope_1.sendLicenseRequired)(res, "maxPhoneApprovalChannels", limitMessage);
+                return;
+            }
+            warnings.push(`${limitMessage} Until then only Telegram gets Approve / Reject buttons.`);
         }
         if (next.rollback.url && !features.rollbackWebhooks) {
             warnings.push("Compensating rollback webhooks are a Mont Pro feature: the URL is saved but will not be called until a license is active.");

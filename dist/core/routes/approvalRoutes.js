@@ -1,6 +1,7 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.registerApprovalRoutes = registerApprovalRoutes;
+const approvals_1 = require("../approvals");
 const utils_1 = require("../utils");
 const protection_1 = require("../protection");
 const scope_1 = require("./scope");
@@ -92,16 +93,18 @@ function registerApprovalRoutes(router, ctx) {
                 return;
             }
             const rawDecision = req.body?.decision;
-            const normalized = typeof rawDecision === "string" ? rawDecision.trim().toUpperCase() : "";
+            const normalized = typeof rawDecision === "string" ? rawDecision.trim().toUpperCase().replace(/[\s&-]+/g, "_") : "";
+            // "EDIT_APPROVE" / "EDIT_AND_APPROVE" / "EDIT": an explicit Edit & Approve. Same as APPROVE plus edits.
+            const explicitEdit = normalized === "EDIT" || normalized === "EDIT_APPROVE" || normalized === "EDIT_AND_APPROVE";
             let decision;
-            if (normalized === "APPROVE" || normalized === "APPROVED")
+            if (normalized === "APPROVE" || normalized === "APPROVED" || explicitEdit)
                 decision = "APPROVE";
             else if (normalized === "REJECT" || normalized === "REJECTED")
                 decision = "REJECT";
             else if (normalized === "RETRY")
                 decision = "RETRY";
             else {
-                (0, utils_1.sendError)(res, 400, "Bad Request", 'decision must be "APPROVE", "REJECT" or "RETRY".');
+                (0, utils_1.sendError)(res, 400, "Bad Request", 'decision must be "APPROVE", "REJECT", "RETRY" or "EDIT_APPROVE".');
                 return;
             }
             // Defence in depth: the auth middleware already refuses non-GET calls from viewers.
@@ -112,6 +115,16 @@ function registerApprovalRoutes(router, ctx) {
             // "Edit & Approve": { decision: "APPROVE", modifiedBody?: <JSON>, modifiedQuery?: { name: "value" } }
             const b = (req.body ?? {});
             const edits = b.modifiedBody !== undefined || b.modifiedQuery !== undefined ? { body: b.modifiedBody, query: b.modifiedQuery } : undefined;
+            // Fail closed: an Edit & Approve attempt without Pro / Agency / Trial is 403 and never touches the row.
+            if ((explicitEdit || edits !== undefined) && !ctx.license.current().features.payloadPatching) {
+                const refused = (0, approvals_1.editRequiresPro)();
+                res.status(refused.status).json(refused.body);
+                return;
+            }
+            if (explicitEdit && edits === undefined) {
+                (0, utils_1.sendError)(res, 400, "Bad Request", "Edit & Approve needs modifiedBody and/or modifiedQuery.");
+                return;
+            }
             const result = await approvals.decide(id, decision, (0, scope_1.actorOf)(req), edits);
             res.status(result.status).json(result.body);
         }

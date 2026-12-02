@@ -135,7 +135,8 @@ describe("1. Ed25519 offline license enforcement", () => {
 
     const queued = await (await call(h.base, "POST", "/api/refund", { amount: 250 })).json();
     const edit = await h.admin("POST", `/approvals/${queued.approvalId}/decide`, { decision: "APPROVE", modifiedBody: { amount: 50 } });
-    assert.equal(edit.status, 402);
+    assert.equal(edit.status, 403, "Edit & Approve on Community is 403 Forbidden");
+    assert.equal(edit.data.feature, "payloadPatching");
     assert.equal(await pendingStatus(h.dbPath, queued.approvalId), "PENDING", "a refused edit changes nothing");
     // Community still has local approvals.
     assert.equal((await h.admin("POST", `/approvals/${queued.approvalId}/decide`, { decision: "APPROVE" })).status, 200);

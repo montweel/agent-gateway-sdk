@@ -16,7 +16,8 @@ import { defaultAnchorPath, readStateFile, writeStateFile } from "./installAncho
  *
  * Resolution order: a signed key (host option, then MONT_LICENSE_KEY env, then the one activated
  * in the dashboard), then the free 7-day trial that starts on first boot. COMMUNITY is the
- * fallback; it never gates the proxy itself, only the Pro / Agency extras (see LicenseFeatures).
+ * fallback; it never gates the proxy itself or basic phone Approve / Reject, only the Pro / Agency
+ * extras (see LicenseFeatures).
  */
 
 /**
@@ -58,15 +59,30 @@ const TRIAL_EXPIRED_REASON = `Your 7-day instant Pro trial has ended. ${FREE_TRI
 export type LicenseTier = "COMMUNITY" | "PRO" | "AGENCY";
 export const LICENSE_TIERS: LicenseTier[] = ["COMMUNITY", "PRO", "AGENCY"];
 
-/** What a tier unlocks. COMMUNITY keeps local approvals, payload rules, budgets, redaction and CSV export. */
+/**
+ * What a tier unlocks. COMMUNITY keeps local approvals, payload rules, budgets, redaction, CSV export
+ * and basic phone approvals (binary Approve / Reject over one zero-tunnel Telegram or Slack connection).
+ *
+ * Phone approvals are two separate capabilities:
+ *   interactiveApprovals  Basic Phone Approvals: every tier (Community, Trial, Pro, Agency)
+ *   payloadPatching       Edit & Approve: Pro, Agency and an active Trial only
+ */
 export interface LicenseFeatures {
   /** More than one workspace (client store) on this installation. */
   multiWorkspace: boolean;
-  /** Zero-tunnel Telegram / Slack Approve & Reject buttons (long-polling / Socket Mode) and bot commands. */
+  /**
+   * Basic Phone Approvals (every tier): zero-tunnel Telegram long-polling / Slack Socket Mode alerts with
+   * binary Approve & Reject buttons, plus bot commands. Community is limited by maxPhoneApprovalChannels.
+   */
   interactiveApprovals: boolean;
+  /**
+   * Zero-tunnel approval connections that may run at once (Telegram polling bot/chat, Slack Socket Mode).
+   * Community: 1 (Telegram OR Slack, on its single workspace). Paid: both.
+   */
+  maxPhoneApprovalChannels: number;
   /** Compensating rollback webhook on Revoke. */
   rollbackWebhooks: boolean;
-  /** Edit & Approve: change the body / query of a held request before it runs. */
+  /** Edit & Approve (Pro / Agency / Trial): change the body / query of a held request before it runs. */
   payloadPatching: boolean;
   /** GET /audit/verify: prove the hash-chained audit ledger was not modified. */
   auditVerification: boolean;
@@ -80,13 +96,22 @@ export const COMMUNITY_MAX_WORKSPACES = 1;
 export const PRO_DEFAULT_MAX_WORKSPACES = 3;
 export const AGENCY_DEFAULT_MAX_WORKSPACES = 25;
 export const MAX_LICENSED_WORKSPACES = 10_000;
+/** Zero-tunnel phone-approval connections: Community gets one (Telegram polling OR Slack Socket Mode). */
+export const COMMUNITY_MAX_PHONE_APPROVAL_CHANNELS = 1;
+export const PAID_MAX_PHONE_APPROVAL_CHANNELS = 2;
+
+/** Shown wherever Edit & Approve is refused (API 403, chat callbacks). */
+export const EDIT_APPROVE_REQUIRES_PRO_MESSAGE =
+  "Edit & Approve requires a Mont Pro license (or the built-in 7-day instant trial). On Community you can still Approve or Reject the request as is.";
 
 export function featuresFor(tier: LicenseTier, maxWorkspaces: number): LicenseFeatures {
   const paid = tier !== "COMMUNITY";
   const agency = tier === "AGENCY";
   return {
     multiWorkspace: paid && maxWorkspaces > 1,
-    interactiveApprovals: paid,
+    // Basic phone approvals are free on every tier; only the channel count differs.
+    interactiveApprovals: true,
+    maxPhoneApprovalChannels: paid ? PAID_MAX_PHONE_APPROVAL_CHANNELS : COMMUNITY_MAX_PHONE_APPROVAL_CHANNELS,
     rollbackWebhooks: paid,
     payloadPatching: paid,
     auditVerification: paid,

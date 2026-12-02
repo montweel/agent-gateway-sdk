@@ -291,29 +291,45 @@ Each **workspace** has its own rules, budgets, upstream URL, emergency switch, b
 
 ## Deploy with Docker
 
+The official image is **`ghcr.io/montweel/agent-gateway`** (`linux/amd64` and `linux/arm64`). Tags: `latest`, `2.1`, `2.1.0`.
+
+Copy [`docker-compose.yml`](docker-compose.yml) next to your other services, then:
+
 ```bash
 docker compose up -d
 ```
 
 `docker-compose.yml` runs the standalone proxy with these defaults:
-- the agent-facing proxy on **:8080**
-- the admin console on **127.0.0.1:3000** (local only by default)
-- data in a named volume mounted at **/data** (SQLite WAL, rules, config)
+- the agent-facing proxy on **:8080** (`8080:8080`)
+- the admin console on **127.0.0.1:3000** only (`127.0.0.1:3000:3000`)
+- data in the named volume `mont-data`, mounted at **/data**: the SQLite WAL database, rules, config and audit log. It survives restarts and upgrades.
+- the license install anchor in the named volume `mont-anchor`, mounted at `/home/node/.montweel`
 - a non-root user, a read-only root filesystem and no Linux capabilities
-- a health check
+- a health check on `GET /api/agent-admin/auth/status` (admin port), which returns 200 once the database is ready
 
 To run it next to existing containers:
 1. Join their network (see the commented `networks:` block).
-2. Point Mont at `http://your-api:4000` in Gateway Setup.
+2. Set your API with `UPSTREAM_URL: "http://your-api:4000"` in `environment:`, or in the console under Gateway Setup. If you set `UPSTREAM_URL`, it is applied on every start and overrides the console value.
 
 On first boot, `docker compose logs mont` shows the setup key, or you can set `SETUP_TOKEN`.
 
+**Upgrade:** `docker compose pull && docker compose up -d`. Your data stays in the volumes.
+
+Without Compose:
+
 ```bash
-docker build -t montweel/agent-gateway:2.0.0 .
-docker run -d -p 8080:8080 -p 127.0.0.1:3000:3000 -v mont-data:/data montweel/agent-gateway:2.0.0
+docker run -d --name mont --restart unless-stopped \
+  -p 8080:8080 -p 127.0.0.1:3000:3000 \
+  -v mont-data:/data -v mont-anchor:/home/node/.montweel \
+  -e UPSTREAM_URL=http://your-api:4000 \
+  ghcr.io/montweel/agent-gateway:latest
 ```
 
-The image is multi-stage on Node 20 Alpine. Slack Socket Mode's WebSocket client is enabled with `--experimental-websocket` (it is built in from Node 22).
+To build locally, uncomment `build: .` in `docker-compose.yml` and run `docker compose up -d --build`, or run `docker build -t agent-gateway:dev .`.
+
+The image is a multi-stage build on Node 22 (Debian bookworm-slim, glibc, for the native `sqlite3` driver). It runs `node /app/dist/cli.js start --data-dir /data` under `tini`. In the container these are set: `HOST=0.0.0.0`, `PORT=8080`, `ADMIN_HOST=0.0.0.0`, `ADMIN_PORT=3000`, `NODE_ENV=production`. Limit exposure with the published ports, not these variables.
+
+**Releases:** pushing a `v*` git tag (for example `v2.1.0`) runs `.github/workflows/docker.yml`. It publishes `2.1.0`, `2.1` and `latest` to GHCR using the built-in `GITHUB_TOKEN`. You can also start it by hand from the Actions tab (*Run workflow*).
 
 **Other hosts:** Mont runs anywhere Node does: AWS ECS/EC2, Render, Fly.io, Railway, Kubernetes or a VPS. Mount a persistent volume for the data folder.
 
@@ -330,6 +346,7 @@ The image is multi-stage on Node 20 Alpine. Slack Socket Mode's WebSocket client
 |---|---|---|
 | `PORT` / `HOST` | Agent-facing listen port / bind address (`0.0.0.0` in containers) | `8080` (CLI) / `127.0.0.1` |
 | `ADMIN_PORT` / `ADMIN_HOST` | Admin API + dashboard listener | `3000` / `127.0.0.1` |
+| `UPSTREAM_URL` | (`start`) upstream API to protect, same as `--target`; saved to `config.json` on every start | unset (Setup tab value) |
 | `TRUST_PROXY` | `true` behind exactly one reverse proxy (client IPs from `X-Forwarded-For`) | off |
 | `CORS_ORIGINS` | Browser origins allowed to call the admin API | dev: `http://localhost:5173` |
 | `SETUP_TOKEN` | First-boot setup key (create the owner from another machine) | random, printed at startup |

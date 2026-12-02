@@ -2,25 +2,29 @@
 #
 # Mont Agent Gateway: standalone no-code proxy + admin console.
 #
-#   docker build -t montweel/agent-gateway:2.0.0 .
-#   docker run -d -p 8080:8080 -p 127.0.0.1:3000:3000 -v mont-data:/data montweel/agent-gateway:2.0.0
+#   docker run -d --name mont \
+#     -p 8080:8080 -p 127.0.0.1:3000:3000 \
+#     -v mont-data:/data -v mont-anchor:/home/node/.montweel \
+#     ghcr.io/montweel/agent-gateway:latest
 #
 # Agents call  http://<host>:8080/api/...      Admin console  http://127.0.0.1:3000/agent-admin/
 # Everything that must survive a restart (logs.db + WAL, rules.json, config.json, mont-state.json)
 # lives in the /data volume.
-
-ARG NODE_VERSION=20
+#
+# Base image: Debian bookworm-slim (glibc). The `sqlite3` driver is a native addon; glibc prebuilt
+# binaries are the best-supported path, so this avoids musl/Alpine surprises on amd64 and arm64.
 
 # ---------------------------------------------------------------------------
-# 1. Build: compile the gateway (tsc) and the React dashboard (vite), then drop dev dependencies.
+# 1. build: compile the gateway (tsc) and the React dashboard (vite).
+#    Output is plain JS/HTML, so it runs once on the build machine's own CPU even for
+#    multi-arch images (no slow QEMU emulation for this stage).
 # ---------------------------------------------------------------------------
-FROM node:${NODE_VERSION}-alpine AS build
-# sqlite3 is a native addon: toolchain in case no prebuilt musl binary matches.
-RUN apk add --no-cache python3 make g++
+FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS build
 WORKDIR /app
 
 COPY package.json package-lock.json ./
-RUN npm ci --no-audit --no-fund
+# --ignore-scripts: only the TypeScript compiler is needed here; the native sqlite3 addon is built in `deps`.
+RUN npm ci --ignore-scripts --no-audit --no-fund
 
 COPY dashboard/package.json dashboard/package-lock.json ./dashboard/
 RUN npm --prefix dashboard ci --no-audit --no-fund
@@ -28,38 +32,60 @@ RUN npm --prefix dashboard ci --no-audit --no-fund
 COPY tsconfig.json ./
 COPY src ./src
 COPY dashboard ./dashboard
-RUN npm run build:all \
- && npm prune --omit=dev --no-audit --no-fund
+RUN npm run build:all
 
 # ---------------------------------------------------------------------------
-# 2. Runtime: production files only, non-root, data on a volume.
+# 2. deps: production dependencies for the TARGET platform (sqlite3 native addon).
+#    The full bookworm image already has python3/make/g++ in case no prebuilt binary matches.
 # ---------------------------------------------------------------------------
-FROM node:${NODE_VERSION}-alpine AS runtime
-RUN apk add --no-cache tini
+FROM node:22-bookworm AS deps
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev --no-audit --no-fund && npm cache clean --force
+
+# ---------------------------------------------------------------------------
+# 3. runtime: production files only, non-root, data on a volume.
+# ---------------------------------------------------------------------------
+FROM node:22-bookworm-slim AS runtime
+
+LABEL org.opencontainers.image.title="Mont Agent Gateway" \
+      org.opencontainers.image.description="Access control, approvals and audit trail for AI agents calling your APIs and MCP tools." \
+      org.opencontainers.image.source="https://github.com/montweel/agent-gateway-sdk" \
+      org.opencontainers.image.url="https://montweel.com"
+
+# tini runs as PID 1 and forwards SIGTERM so the gateway closes SQLite cleanly (WAL checkpoint, ledger sealed).
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends tini \
+ && rm -rf /var/lib/apt/lists/*
 
 ENV NODE_ENV=production \
-    # Bind inside the container; publish the admin port on 127.0.0.1 only (see docker-compose.yml).
+    # Bind on all interfaces INSIDE the container. Restrict exposure with the published ports
+    # (docker-compose.yml publishes the admin console on 127.0.0.1 only).
     HOST=0.0.0.0 \
     PORT=8080 \
     ADMIN_HOST=0.0.0.0 \
-    ADMIN_PORT=3000 \
-    # Slack Socket Mode uses the built-in WebSocket client (behind a flag on Node 20, default on 22+).
-    NODE_OPTIONS=--experimental-websocket
+    ADMIN_PORT=3000
 
+# Application files stay root-owned (read-only for the app user).
 WORKDIR /app
-COPY --from=build --chown=node:node /app/node_modules ./node_modules
-COPY --from=build --chown=node:node /app/dist ./dist
-COPY --from=build --chown=node:node /app/dashboard/dist ./dashboard/dist
-COPY --chown=node:node package.json README.md TERMS.md ./
+COPY --from=deps /app/node_modules ./node_modules
+COPY --from=build /app/dist ./dist
+COPY --from=build /app/dashboard/dist ./dashboard/dist
+COPY package.json README.md TERMS.md ./
 
-RUN mkdir -p /data /home/node/.montweel && chown -R node:node /data /home/node/.montweel
+# Writable state: /data (database, rules, config) and the license install anchor.
+RUN mkdir -p /data /home/node/.montweel \
+ && chown node:node /data /home/node/.montweel
+
 USER node
+# Working directory = data folder, so even a custom `command:` without --data-dir keeps state in /data.
+WORKDIR /data
 VOLUME ["/data"]
 EXPOSE 8080 3000
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD wget -q -O /dev/null http://127.0.0.1:3000/agent-admin/ || exit 1
+# Admin API auth status: public, tiny, and it only answers 200 once the SQLite database is ready.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+  CMD ["node", "-e", "fetch('http://127.0.0.1:'+(process.env.ADMIN_PORT||3000)+'/api/agent-admin/auth/status').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
 
-# tini forwards SIGTERM so the gateway closes SQLite cleanly (WAL checkpoint, ledger sealed).
-ENTRYPOINT ["/sbin/tini", "--", "node", "dist/cli.js"]
+ENTRYPOINT ["/usr/bin/tini", "--", "node", "/app/dist/cli.js"]
 CMD ["start", "--data-dir", "/data"]

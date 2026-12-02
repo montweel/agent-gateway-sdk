@@ -71,6 +71,7 @@ Options for mcp-stdio:
 
 Options for start:
   --target <url>       upstream API to protect (saved to config.json), e.g. https://api.mystore.com
+                       (default: UPSTREAM_URL env; if neither is set, the Setup tab value is kept)
   --port <n>           proxy port (default: PORT env, then the Setup tab value, then ${DEFAULT_PROXY_PORT})
   --host <addr>        proxy bind address (default: HOST env or 127.0.0.1; use 0.0.0.0 to expose it)
   --admin-port <n>     admin console port (default: ADMIN_PORT env or ${DEFAULT_ADMIN_PORT})
@@ -116,12 +117,15 @@ async function start(argv: string[]): Promise<void> {
   const adminHost = values["admin-host"] ?? process.env.ADMIN_HOST ?? "127.0.0.1";
   if (adminPort === proxyPort) throw new Error(`The admin port and the proxy port are both ${proxyPort}. Pick different ports.`);
 
-  if (values.target !== undefined) {
-    const parsed = parseTargetUrl(values.target, proxyPort);
-    if (!parsed.ok) throw new Error(`--target: ${parsed.message}`);
+  // --target wins over UPSTREAM_URL (handy in Docker); either one is saved to config.json.
+  const envTarget = process.env.UPSTREAM_URL?.trim() || undefined;
+  const target = values.target ?? envTarget;
+  if (target !== undefined) {
+    const parsed = parseTargetUrl(target, proxyPort);
+    if (!parsed.ok) throw new Error(`${values.target !== undefined ? "--target" : "UPSTREAM_URL"}: ${parsed.message}`);
     const store = createConfigStore(configPath, {});
     store.save({ ...store.load(), targetUrl: parsed.url });
-    console.log(`Upstream target set to ${parsed.url}`);
+    console.log(`Upstream target set to ${parsed.url}${values.target === undefined ? " (from UPSTREAM_URL)" : ""}`);
   }
 
   const gateway = createAgentGateway({ port: proxyPort, rulesPath, configPath, dbPath, adminPort, adminHost });

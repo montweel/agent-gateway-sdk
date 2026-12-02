@@ -1,12 +1,13 @@
 # Rebuilt inside the image
 node_modules
-dashboard/node_modules
+**/node_modules
 dist
 dashboard/dist
 
-# Secrets and local runtime state: never baked into an image
+# Secrets and local runtime state: never sent to the Docker build or baked into an image
 .keys
 *.key
+*.pem
 .env
 .env.*
 config.json
@@ -16,9 +17,15 @@ logs.db*
 *.db
 *.db-wal
 *.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+*.sqlite-*
+leads*.csv
 
 # Not needed to build the gateway
 .git
+.gitignore
 .github
 .vscode
 .idea
@@ -26,10 +33,17 @@ claude
 tests
 examples
 scripts
+coverage
+tmp
+temp
+.cache
 *.tgz
 *.log
+*.tsbuildinfo
+.DS_Store
+Thumbs.db
 **/*_old*
 **/*_orig*
 Dockerfile
-docker-compose.yml
+docker-compose*.yml
 .dockerignore

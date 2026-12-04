@@ -447,7 +447,14 @@ npm run dev            # gateway with reload; dashboard: npm --prefix dashboard 
 Tests run real gateways on temporary folders with a throwaway license key pair, and never touch your `~/.montweel` install anchor.
 
 ---
+##Glama Badge
+[![Mont - Agent Gateway SDK MCP server – quality and maintenance score on Glama](https://glama.ai/mcp/servers/montweel/agent-gateway-sdk/badges/card.svg)](https://glama.ai/mcp/servers/montweel/agent-gateway-sdk)
 
+---
+##Score Badge
+[![Mont - Agent Gateway SDK MCP server – quality and maintenance score on Glama](https://glama.ai/mcp/servers/montweel/agent-gateway-sdk/badges/score.svg)](https://glama.ai/mcp/servers/montweel/agent-gateway-sdk)
+
+---
 ## Search keywords
 
 ai-agents · agent-gateway · api-firewall · mcp · mcp-proxy · human-in-the-loop · prompt-injection · ai-safety · rate-limiter · spending-limits · audit-log · tamper-evident · reverse-proxy · sqlite · local-first · zero-infrastructure · multi-tenant · shopify · stripe · nodejs · typescript · express-middleware

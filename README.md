@@ -22,6 +22,7 @@ It needs no Redis, no Postgres and no cloud account: everything lives in an embe
 🌐 [montweel.com](https://montweel.com) · 🎁 [Free 90-day Pro trial key](https://montweel.com/#license-renewal) · ⚖️ [TERMS.md](./TERMS.md)
 
 ---
+[![Glama Score](https://glama.ai/mcp/servers/montweel/agent-gateway-sdk/badges/score.svg)](https://glama.ai/mcp/servers/montweel/agent-gateway-sdk)
 
 ## The problem
 
@@ -447,12 +448,9 @@ npm run dev            # gateway with reload; dashboard: npm --prefix dashboard 
 Tests run real gateways on temporary folders with a throwaway license key pair, and never touch your `~/.montweel` install anchor.
 
 ---
-##Glama Badge
-[![Mont - Agent Gateway SDK MCP server – quality and maintenance score on Glama](https://glama.ai/mcp/servers/montweel/agent-gateway-sdk/badges/card.svg)](https://glama.ai/mcp/servers/montweel/agent-gateway-sdk)
+## Glama
 
----
-##Score Badge
-[![Mont - Agent Gateway SDK MCP server – quality and maintenance score on Glama](https://glama.ai/mcp/servers/montweel/agent-gateway-sdk/badges/score.svg)](https://glama.ai/mcp/servers/montweel/agent-gateway-sdk)
+[![Mont - Agent Gateway SDK MCP server - quality and maintenance score on Glama](https://glama.ai/mcp/servers/montweel/agent-gateway-sdk/badges/card.svg)](https://glama.ai/mcp/servers/montweel/agent-gateway-sdk)
 
 ---
 ## Search keywords

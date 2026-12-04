@@ -1,0 +1,102 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.montweel/agent-gateway-sdk",
+  "title": "Mont Agent Gateway",
+  "description": "Fail-closed MCP firewall proxy: allow/block/approve tool calls, phone approvals, hash-chained audit",
+  "version": "2.2.0",
+  "websiteUrl": "https://montweel.com",
+  "repository": {
+    "url": "https://github.com/montweel/agent-gateway-sdk",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "npm",
+      "registryBaseUrl": "https://registry.npmjs.org",
+      "identifier": "agent-gateway-sdk",
+      "version": "2.2.0",
+      "runtimeHint": "npx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp-stdio",
+          "description": "Run Mont as a stdio MCP proxy in front of another MCP server."
+        },
+        {
+          "type": "named",
+          "name": "--data-dir",
+          "description": "Absolute folder for rules.json, config.json and the SQLite audit log (share it between sessions).",
+          "valueHint": "/Users/you/.mont",
+          "isRequired": false
+        },
+        {
+          "type": "positional",
+          "value": "--",
+          "description": "Separator: everything after it is the MCP server command Mont wraps."
+        },
+        {
+          "type": "positional",
+          "valueHint": "upstream_mcp_command",
+          "description": "The wrapped MCP server command and its arguments, e.g. npx -y @modelcontextprotocol/server-filesystem /data",
+          "isRequired": true,
+          "isRepeated": true
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "MONT_AGENT_KEY",
+          "description": "Optional agk_ agent key or mws_ workspace key identifying this MCP client.",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "MONT_LICENSE_KEY",
+          "description": "Optional Pro / Agency license key. Community features work without it.",
+          "isRequired": false,
+          "isSecret": true
+        }
+      ]
+    },
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/montweel/agent-gateway:2.2.0",
+      "runtimeHint": "docker",
+      "transport": {
+        "type": "stdio"
+      },
+      "runtimeArguments": [
+        { "type": "positional", "value": "-i" },
+        { "type": "positional", "value": "--rm" },
+        {
+          "type": "named",
+          "name": "-v",
+          "value": "mont-data:/data",
+          "description": "Persistent volume for rules, settings and the audit log."
+        }
+      ],
+      "packageArguments": [
+        { "type": "positional", "value": "mcp-stdio" },
+        { "type": "named", "name": "--data-dir", "value": "/data" },
+        { "type": "positional", "value": "--" },
+        {
+          "type": "positional",
+          "valueHint": "upstream_mcp_command",
+          "description": "The wrapped MCP server command, run inside the container (e.g. npx -y @modelcontextprotocol/server-fetch).",
+          "isRequired": true,
+          "isRepeated": true
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "MONT_AGENT_KEY",
+          "description": "Optional agk_ agent key or mws_ workspace key identifying this MCP client.",
+          "isRequired": false,
+          "isSecret": true
+        }
+      ]
+    }
+  ]
+}

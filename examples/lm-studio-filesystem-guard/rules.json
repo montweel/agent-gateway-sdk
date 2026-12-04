@@ -1,0 +1,49 @@
+{
+  "MCP /api/mcp/tools/list_allowed_directories": { "mode": "ALLOW", "description": "Which folders the server may touch" },
+  "MCP /api/mcp/tools/list_directory": { "mode": "ALLOW", "description": "List a folder" },
+  "MCP /api/mcp/tools/list_directory_with_sizes": { "mode": "ALLOW", "description": "List a folder with sizes" },
+  "MCP /api/mcp/tools/directory_tree": { "mode": "ALLOW", "description": "Recursive tree" },
+  "MCP /api/mcp/tools/search_files": { "mode": "ALLOW", "description": "Glob search" },
+  "MCP /api/mcp/tools/get_file_info": { "mode": "ALLOW", "description": "File metadata" },
+  "MCP /api/mcp/tools/read_*": {
+    "mode": "ALLOW",
+    "description": "read_text_file, read_media_file (and the legacy read_file); never secret files",
+    "policies": [
+      {
+        "name": "no secret files",
+        "when": [{ "field": "body.path", "op": "regex", "value": "(^|[\\\\/])(\\.env[^\\\\/]*|\\.ssh|\\.aws|\\.gnupg|id_rsa[^\\\\/]*|[^\\\\/]*\\.pem)([\\\\/]|$)", "flags": "i" }],
+        "mode": "BLOCK"
+      }
+    ]
+  },
+  "MCP /api/mcp/tools/read_multiple_files": {
+    "mode": "REQUIRE_APPROVAL",
+    "description": "Batch reads take a paths array, which the secret-file regex cannot inspect item by item, so a human checks them"
+  },
+  "MCP /api/mcp/tools/write_file": {
+    "mode": "REQUIRE_APPROVAL",
+    "description": "Creating or overwriting a file waits for a human",
+    "policies": [
+      { "name": "no path traversal", "when": [{ "field": "body.path", "op": "contains", "value": ".." }], "mode": "BLOCK" }
+    ]
+  },
+  "MCP /api/mcp/tools/edit_file": {
+    "mode": "REQUIRE_APPROVAL",
+    "description": "Edits wait for a human (a dry run is still a write request)",
+    "policies": [
+      { "name": "no path traversal", "when": [{ "field": "body.path", "op": "contains", "value": ".." }], "mode": "BLOCK" }
+    ]
+  },
+  "MCP /api/mcp/tools/append_file": {
+    "mode": "REQUIRE_APPROVAL",
+    "description": "Appending to a file waits for a human",
+    "policies": [
+      { "name": "no path traversal", "when": [{ "field": "body.path", "op": "contains", "value": ".." }], "mode": "BLOCK" }
+    ]
+  },
+  "MCP /api/mcp/tools/copy_file": { "mode": "REQUIRE_APPROVAL", "description": "Copies wait for a human" },
+  "MCP /api/mcp/tools/create_directory": { "mode": "REQUIRE_APPROVAL", "description": "New folders wait for a human" },
+  "MCP /api/mcp/tools/move_file": { "mode": "REQUIRE_APPROVAL", "description": "Moves and renames wait for a human" },
+  "MCP /api/mcp/tools/*delete*": { "mode": "BLOCK", "description": "Deletes are never allowed" },
+  "MCP /api/mcp/tools/*remove*": { "mode": "BLOCK", "description": "Removes are never allowed" }
+}

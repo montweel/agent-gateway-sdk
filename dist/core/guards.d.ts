@@ -1,0 +1,59 @@
+import type { GatewayContext } from "./context";
+import type { Rule } from "./types";
+export { validateBudget, validateDedupe } from "./policy";
+import type { PolicyDecision } from "./policy";
+/**
+ * Stateful guards that look across requests (policies only see one request at a time):
+ *
+ *   budget  "agents may auto-refund at most $300 per hour" - 20 refunds of $90 each would
+ *           pass a per-request "amount <= 100" tier, but not this.
+ *   dedupe  "never the same refund twice" - a looping agent re-issuing a refund for the same
+ *           orderId is refused (or held) while the first one is allowed, queued or executed.
+ *
+ * Both are persistent (SQLite guard_ledger, survive restarts) and race-free inside a process:
+ * check-and-record for a rule runs under a per-rule lock, so a burst of 50 concurrent requests
+ * cannot all see "budget left" before any of them is recorded. Every failure fails closed.
+ */
+/** Best-effort money value of a request body, used for audit rows and "money protected" totals. */
+export declare function extractAmount(body: unknown): number | null;
+export interface GuardSession {
+    decision: PolicyDecision;
+    /** Human-readable reason when a guard changed the decision. */
+    reason: string | null;
+    /** Records the request in the ledger. Call before forwarding / right after queueing. */
+    commit(actionId: number | null): Promise<void>;
+    /** Always call (finally). Releases the per-rule lock. */
+    release(): void;
+}
+export interface BudgetUsage {
+    ruleKey: string;
+    workspaceId: number;
+    workspaceSlug: string;
+    field: string;
+    max: number;
+    windowMinutes: number;
+    per: "global" | "caller";
+    onExceed: string;
+    /** Global: total spent in the window. Per caller: the highest single caller's spend. */
+    spent: number;
+    remaining: number;
+}
+export interface Guards {
+    /** `ruleKey` is the workspace-scoped key (scopedRuleKey), so clients never share a budget or ledger. */
+    evaluate(ruleKey: string | null, rule: Rule | null, decision: PolicyDecision, body: unknown, callerId: string): Promise<GuardSession>;
+    /** Spend from a human-approved request counts toward the budget too. */
+    recordApproved(ruleKey: string, rule: Rule, body: unknown, actionId: number, callerId: string): Promise<void>;
+    /** Budgets of one workspace, or of every workspace when omitted. */
+    usage(workspaceId?: number | null): Promise<BudgetUsage[]>;
+    /**
+     * Read-only budget check (no lock, no ledger write): why `body` would push the rule's budget past
+     * its max, or null when it fits (or the rule has no budget). Fails closed on a missing amount.
+     */
+    budgetExceededBy(ruleKey: string, rule: Rule, body: unknown, callerId: string): Promise<string | null>;
+}
+/** Identity used for per-caller budgets: the agent key when there is one, else the IP bucket. */
+export declare function callerIdOf(caller: {
+    agentKeyId: number | null;
+    ip: string;
+}): string;
+export declare function createGuards(ctx: GatewayContext): Guards;

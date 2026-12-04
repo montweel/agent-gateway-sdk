@@ -1,0 +1,22 @@
+{
+  "GET /api/refunds": {
+    "mode": "ALLOW",
+    "description": "List refunds issued so far",
+    "rateLimit": 60
+  },
+  "POST /api/refunds": {
+    "mode": "REQUIRE_APPROVAL",
+    "description": "Refunds: up to $50 run automatically (capped at $200/hour in total), larger ones wait for a human, above $500 never",
+    "rateLimit": 20,
+    "policies": [
+      { "name": "never above $500", "when": [{ "field": "body.amount", "op": ">", "value": 500 }], "mode": "BLOCK" },
+      { "name": "auto-refund up to $50", "when": [{ "field": "body.amount", "op": "<=", "value": 50 }], "mode": "ALLOW" }
+    ],
+    "budget": { "field": "body.amount", "max": 200, "windowMinutes": 60, "per": "global", "onExceed": "BLOCK" },
+    "dedupe": { "fields": ["body.charge"], "windowMinutes": 1440, "onDuplicate": "BLOCK" }
+  },
+  "POST /api/transfers": {
+    "mode": "BLOCK",
+    "description": "Agents may never move money out of the account"
+  }
+}

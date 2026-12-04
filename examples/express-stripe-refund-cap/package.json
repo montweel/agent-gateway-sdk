@@ -1,0 +1,25 @@
+{
+  "name": "mont-express-stripe-refund-cap",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Express AI-agent refunds with per-route caps, a hard spending budget and human approvals (agent-gateway-sdk, no Redis).",
+  "scripts": {
+    "dev": "tsx server.ts",
+    "start": "tsx server.ts",
+    "typecheck": "tsc --noEmit",
+    "smoke": "node smoke.mjs"
+  },
+  "engines": {
+    "node": ">=20.17.0"
+  },
+  "dependencies": {
+    "agent-gateway-sdk": "^2.2.0",
+    "express": "^5.1.0"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.3",
+    "@types/node": "^22.0.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.6.3"
+  }
+}

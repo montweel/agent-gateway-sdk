@@ -1,0 +1,113 @@
+name: Publish to Official MCP Registry
+
+# Publishes server.json to registry.modelcontextprotocol.io as io.github.montweel/agent-gateway-sdk.
+# Auth: GitHub OIDC (no secrets). The io.github.montweel/* namespace is proven by this workflow
+# running in the montweel GitHub org; npm ownership by "mcpName" in package.json; OCI ownership by
+# the io.modelcontextprotocol.server.name label in the Dockerfile.
+#
+# Runs after a GitHub Release is published (same trigger as publish.yml), or by hand from the Actions tab.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: mcp-registry
+  cancel-in-progress: false
+
+env:
+  MCP_PUBLISHER_VERSION: v1.8.1
+  NPM_PACKAGE: agent-gateway-sdk
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check server.json matches package.json
+        run: node scripts/sync-server-json.mjs --check
+
+      - name: Read version
+        id: v
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if [ "${{ github.event_name }}" = "release" ]; then
+            TAG="${{ github.event.release.tag_name }}"
+            if [ "${TAG#v}" != "$VERSION" ]; then
+              echo "::error::Release tag $TAG does not match package.json version $VERSION"
+              exit 1
+            fi
+          fi
+
+      # The registry checks the published npm package for "mcpName". publish.yml runs in parallel,
+      # so wait (up to 30 min) until this exact version is on npm.
+      - name: Wait for npm package ${{ steps.v.outputs.version }}
+        run: |
+          for i in $(seq 1 60); do
+            NAME=$(npm view "${NPM_PACKAGE}@${{ steps.v.outputs.version }}" mcpName 2>/dev/null || true)
+            if [ "$NAME" = "io.github.montweel/agent-gateway-sdk" ]; then
+              echo "npm ${NPM_PACKAGE}@${{ steps.v.outputs.version }} is live with mcpName=$NAME"
+              exit 0
+            fi
+            echo "Waiting for npm (attempt $i/60)..."
+            sleep 30
+          done
+          echo "::error::${NPM_PACKAGE}@${{ steps.v.outputs.version }} with mcpName never appeared on npm"
+          exit 1
+
+      # docker.yml builds the multi-arch image on the tag push. Publish the OCI entry only when the
+      # image exists and carries the ownership label; otherwise publish the npm entry alone.
+      - name: Check GHCR image (optional OCI package)
+        run: |
+          IMAGE=$(jq -r '.packages[] | select(.registryType=="oci") | .identifier' server.json)
+          if [ -z "$IMAGE" ]; then echo "No OCI package in server.json"; exit 0; fi
+          for i in $(seq 1 40); do
+            LABEL=$(skopeo inspect --override-os linux --override-arch amd64 "docker://$IMAGE" 2>/dev/null \
+              | jq -r '.Labels["io.modelcontextprotocol.server.name"] // empty' || true)
+            if [ "$LABEL" = "io.github.montweel/agent-gateway-sdk" ]; then
+              echo "$IMAGE is live with the MCP ownership label"
+              exit 0
+            fi
+            echo "Waiting for $IMAGE (attempt $i/40)..."
+            sleep 30
+          done
+          echo "::warning::$IMAGE is not available (or lacks the label); publishing the npm package only"
+          jq 'del(.packages[] | select(.registryType=="oci"))' server.json > server.tmp.json
+          mv server.tmp.json server.json
+
+      - name: Install mcp-publisher ${{ env.MCP_PUBLISHER_VERSION }}
+        run: |
+          os=$(uname -s | tr '[:upper:]' '[:lower:]')
+          arch=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
+          archive="mcp-publisher_${os}_${arch}.tar.gz"
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+          curl --fail --location --silent --show-error --output "$archive" "$base_url/$archive"
+          tar xzf "$archive" mcp-publisher
+          ./mcp-publisher --help > /dev/null
+
+      - name: Validate server.json against the registry schema
+        run: |
+          SCHEMA=$(jq -r '."$schema"' server.json)
+          curl --fail --location --silent --show-error --output schema.json "$SCHEMA"
+          npx --yes -p ajv-cli@5 -p ajv-formats@3 ajv validate --spec=draft7 --strict=false -c ajv-formats -s schema.json -d server.json
+          LEN=$(jq -r '.description | length' server.json)
+          if [ "$LEN" -gt 100 ]; then echo "::error::description is $LEN characters (max 100)"; exit 1; fi
+
+      - name: Log in to the MCP Registry (GitHub OIDC)
+        run: ./mcp-publisher login github-oidc
+
+      - name: Publish to the MCP Registry
+        run: ./mcp-publisher publish
+
+      - name: Summary
+        run: |
+          echo "### Published io.github.montweel/agent-gateway-sdk@${{ steps.v.outputs.version }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "https://registry.modelcontextprotocol.io/v0/servers?search=io.github.montweel/agent-gateway-sdk" >> "$GITHUB_STEP_SUMMARY"

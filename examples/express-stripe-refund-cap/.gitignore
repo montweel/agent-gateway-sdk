@@ -1,0 +1,3 @@
+node_modules/
+.mont-data/
+package-lock.json

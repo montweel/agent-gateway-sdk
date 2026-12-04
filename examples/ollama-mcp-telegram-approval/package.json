@@ -1,0 +1,17 @@
+{
+  "name": "mont-ollama-mcp-telegram-approval",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Ollama + MCP tools behind agent-gateway-sdk with zero-tunnel Telegram approvals.",
+  "scripts": {
+    "setup": "node --env-file=.env setup.mjs"
+  },
+  "engines": {
+    "node": ">=20.17.0"
+  },
+  "dependencies": {
+    "agent-gateway-sdk": "^2.2.0",
+    "express": "^5.1.0"
+  }
+}

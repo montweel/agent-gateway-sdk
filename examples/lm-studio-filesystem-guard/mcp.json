@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "filesystem-guarded": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "agent-gateway-sdk",
+        "mcp-stdio",
+        "--data-dir",
+        "/Users/yourname/.mont",
+        "--",
+        "npx",
+        "-y",
+        "@modelcontextprotocol/server-filesystem",
+        "/Users/yourname/projects"
+      ]
+    }
+  }
+}

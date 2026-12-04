@@ -1,0 +1,26 @@
+{
+  "MCP /api/mcp/tools/list_allowed_directories": { "mode": "ALLOW", "description": "Which folder the model may use" },
+  "MCP /api/mcp/tools/list_directory": { "mode": "ALLOW", "description": "List notes" },
+  "MCP /api/mcp/tools/directory_tree": { "mode": "ALLOW", "description": "Tree of notes" },
+  "MCP /api/mcp/tools/search_files": { "mode": "ALLOW", "description": "Find notes" },
+  "MCP /api/mcp/tools/get_file_info": { "mode": "ALLOW", "description": "Note metadata" },
+  "MCP /api/mcp/tools/read_text_file": { "mode": "ALLOW", "description": "Read a note" },
+  "MCP /api/mcp/tools/read_file": { "mode": "ALLOW", "description": "Read a note (legacy name)" },
+  "MCP /api/mcp/tools/write_file": {
+    "mode": "REQUIRE_APPROVAL",
+    "description": "New or overwritten notes: approve on Telegram",
+    "policies": [
+      { "name": "no path traversal", "when": [{ "field": "body.path", "op": "contains", "value": ".." }], "mode": "BLOCK" }
+    ]
+  },
+  "MCP /api/mcp/tools/edit_file": {
+    "mode": "REQUIRE_APPROVAL",
+    "description": "Edits to a note: approve on Telegram",
+    "policies": [
+      { "name": "no path traversal", "when": [{ "field": "body.path", "op": "contains", "value": ".." }], "mode": "BLOCK" }
+    ]
+  },
+  "MCP /api/mcp/tools/append_file": { "mode": "REQUIRE_APPROVAL", "description": "Appending to a note: approve on Telegram" },
+  "MCP /api/mcp/tools/move_file": { "mode": "REQUIRE_APPROVAL", "description": "Renames: approve on Telegram" },
+  "MCP /api/mcp/tools/*delete*": { "mode": "BLOCK", "description": "Never delete notes" }
+}

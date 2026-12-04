@@ -82,6 +82,23 @@ npx agent-gateway-sdk mcp-stdio --data-dir ~/.mont -- npx -y @modelcontextprotoc
 npx agent-gateway-sdk mcp-http --upstream http://127.0.0.1:9000/mcp
 ```
 
+Use an **absolute** `--data-dir` (`/Users/you/.mont`, `C:\Users\you\.mont`) inside client JSON configs. Most MCP clients start the command without a shell, so `~` is not expanded. The [MCP Firewall Config Generator](https://montweel.com/tools/mcp-config-generator/) builds the wrapped client config, `rules.json` and a Compose file for you, all in the browser.
+
+#### Works with local models (LM Studio & Ollama)
+
+Mont wraps the **MCP server** (or the upstream REST API), not the LLM provider. The model on the other side makes no difference, so the same command works with a local model:
+
+- **LM Studio:** **Program** tab → **Install** → **Edit `mcp.json`** (stored at `~/.lmstudio/mcp.json`), then use the same `mcpServers` entry you would give Claude Desktop. Starter: [`examples/lm-studio-filesystem-guard`](examples/lm-studio-filesystem-guard/).
+- **Ollama:** Ollama itself does not speak MCP; the client that drives it does. Mont works with all of them: `ollama launch claude` (Claude Code on a local model, via `claude mcp add …`), [`ollmcp`](https://github.com/jonigl/mcp-client-for-ollama), Cline, Continue, Open WebUI (through `mcpo` or `mcp-http`), or your own Node / Python tool-calling loop. Starter: [`examples/ollama-mcp-telegram-approval`](examples/ollama-mcp-telegram-approval/).
+
+Smaller local models (8B–32B) misfire tool arguments more often than frontier models: wrong paths, invented amounts, a `write` where a `read` was meant. A desktop "Allow this tool?" popup helps only while someone is watching the screen. Mont adds:
+
+- **Fail-closed argument rules.** It checks `params.arguments` as `body.*`: a path regex, `amount <= 100`, `..` traversal. A call that matches nothing is blocked, and a value sent as text (`"250"`) is never coerced into a number.
+- **Spending caps and duplicate protection**, enforced across sessions through the shared SQLite file.
+- **Headless enforcement.** It works the same when the model runs behind `lms server start`, `ollama serve` or a script with no UI to click.
+- **Zero-tunnel phone approvals.** Telegram long-polling or Slack Socket Mode, with no public URL or open port. The bot token stays in Mont, out of the model's context.
+- **Proof.** Every call, allowed or refused, becomes a SHA-256 hash-chained row in SQLite.
+
 Then open the admin console. **Gateway Setup** walks you through the rest without code:
 - your upstream URL
 - a one-click policy pack (E-commerce, FinTech, CRUD)
@@ -90,6 +107,15 @@ Then open the admin console. **Gateway Setup** walks you through the rest withou
 - business hours
 
 **Try the disaster first:** run `npm run demo:shopify` in a clone of this repo. It shows a prompt-injected support bot refunding every order, first without Mont and then with it.
+
+### Copy-paste starters
+
+| Starter | What it shows |
+|---|---|
+| [`examples/lm-studio-filesystem-guard`](examples/lm-studio-filesystem-guard/) | LM Studio `mcp.json` (macOS/Linux + Windows): reads allowed, secret files blocked, writes need approval, deletes blocked |
+| [`examples/ollama-mcp-telegram-approval`](examples/ollama-mcp-telegram-approval/) | Ollama MCP clients (`ollmcp`, `ollama launch claude`, Cline, Continue) behind `mcp-stdio`, with zero-tunnel Telegram Approve / Reject and a one-command setup |
+| [`examples/express-stripe-refund-cap`](examples/express-stripe-refund-cap/) | TypeScript Express app: refunds up to $50 auto-allowed, larger ones held for a human, more than $500 blocked, a $200/hour hard budget, duplicate protection. No Redis. |
+| [`examples/shopify-refund-demo`](examples/shopify-refund-demo/) | The interactive "AI refund disaster" demo |
 
 ---
 
@@ -291,7 +317,7 @@ Each **workspace** has its own rules, budgets, upstream URL, emergency switch, b
 
 ## Deploy with Docker
 
-The official image is **`ghcr.io/montweel/agent-gateway`** (`linux/amd64` and `linux/arm64`). Tags: `latest`, `2.1`, `2.1.0`.
+The official image is **`ghcr.io/montweel/agent-gateway`** (`linux/amd64` and `linux/arm64`). Tags: `latest`, `<major>.<minor>` (e.g. `2.2`) and the exact version (e.g. `2.2.0`).
 
 Copy [`docker-compose.yml`](docker-compose.yml) next to your other services, then:
 
@@ -329,7 +355,7 @@ To build locally, uncomment `build: .` in `docker-compose.yml` and run `docker c
 
 The image is a multi-stage build on Node 22 (Debian bookworm-slim, glibc, for the native `sqlite3` driver). It runs `node /app/dist/cli.js start --data-dir /data` under `tini`. In the container these are set: `HOST=0.0.0.0`, `PORT=8080`, `ADMIN_HOST=0.0.0.0`, `ADMIN_PORT=3000`, `NODE_ENV=production`. Limit exposure with the published ports, not these variables.
 
-**Releases:** pushing a `v*` git tag (for example `v2.1.0`) runs `.github/workflows/docker.yml`. It publishes `2.1.0`, `2.1` and `latest` to GHCR using the built-in `GITHUB_TOKEN`. You can also start it by hand from the Actions tab (*Run workflow*).
+**Releases:** pushing a `v*` git tag (for example `v2.1.0`) runs `.github/workflows/docker.yml`. It publishes `2.1.0`, `2.1` and `latest` to GHCR using the built-in `GITHUB_TOKEN`. You can also start it by hand from the Actions tab (*Run workflow*). Publishing a GitHub Release then runs `publish.yml` (npm, with provenance) and `mcp-registry.yml`. The second publishes [`server.json`](server.json) to the [Official MCP Registry](https://registry.modelcontextprotocol.io) as `io.github.montweel/agent-gateway-sdk`, using GitHub OIDC with no secrets. `npm version patch|minor|major` keeps `server.json` in step with `package.json` automatically.
 
 **Other hosts:** Mont runs anywhere Node does: AWS ECS/EC2, Render, Fly.io, Railway, Kubernetes or a VPS. Mount a persistent volume for the data folder.
 
@@ -411,8 +437,9 @@ npm run keygen -- verify MONT-V2.eyJ2Ijoy...
 ```bash
 npm install && npm --prefix dashboard install
 npm run typecheck      # gateway + tools
-npm test               # 9 suites, 93 tests: fail-closed chaos, v1.2, v1.3 shop kit, v2.0 enterprise, owner UX,
-                       # audit trail, compliance, secret masking, license gating
+npm test               # 10 files, 103 tests: fail-closed chaos, v1.2, v1.3 shop kit, v2.0 enterprise, owner UX,
+                       # audit trail, compliance, secret masking, license gating, Community phone approvals
+npm run check:server-json   # server.json (MCP Registry) matches package.json
 npm run build:all      # dist/ + dashboard/dist/
 npm run dev            # gateway with reload; dashboard: npm --prefix dashboard run dev
 ```

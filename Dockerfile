@@ -51,7 +51,8 @@ FROM node:22-bookworm-slim AS runtime
 LABEL org.opencontainers.image.title="Mont Agent Gateway" \
       org.opencontainers.image.description="Access control, approvals and audit trail for AI agents calling your APIs and MCP tools." \
       org.opencontainers.image.source="https://github.com/montweel/agent-gateway-sdk" \
-      org.opencontainers.image.url="https://montweel.com"
+      org.opencontainers.image.url="https://montweel.com" \
+      io.modelcontextprotocol.server.name="io.github.montweel/agent-gateway-sdk"
 
 # tini runs as PID 1 and forwards SIGTERM so the gateway closes SQLite cleanly (WAL checkpoint, ledger sealed).
 RUN apt-get update \

@@ -1,8 +1,10 @@
 {
   "name": "agent-gateway-sdk",
   "version": "2.2.0",
-  "description": "Mont Agent Gateway SDK. Use is governed by TERMS.md.",
+  "description": "Fail-closed firewall for AI agents: MCP proxy + Express middleware with human approvals, spending budgets and a hash-chained SQLite audit log. Use is governed by TERMS.md.",
+  "mcpName": "io.github.montweel/agent-gateway-sdk",
   "main": "dist/gateway.js",
+  "types": "dist/gateway.d.ts",
   "bin": {
     "agent-gateway-sdk": "dist/cli.js",
     "mont-gateway": "dist/cli.js"
@@ -18,7 +20,9 @@
     "demo:shopify": "tsx examples/shopify-refund-demo/server.ts",
     "leads": "tsx scripts/find-leads.ts",
     "leads:social": "tsx scripts/find-social-leads.ts",
-    "keygen": "tsx scripts/keygen.ts"
+    "keygen": "tsx scripts/keygen.ts",
+    "version": "node scripts/sync-server-json.mjs && git add server.json",
+    "check:server-json": "node scripts/sync-server-json.mjs --check"
   },
   "repository": {
     "type": "git",
@@ -26,12 +30,30 @@
   },
   "homepage": "https://montweel.com",
   "keywords": [
-    "ai-agents",
-    "gateway",
     "mcp",
+    "mcp-proxy",
+    "mcp-security",
+    "mcp-server",
+    "model-context-protocol",
+    "agent-firewall",
+    "ai-agents",
+    "ai-security",
+    "human-in-the-loop",
+    "lm-studio",
+    "ollama",
+    "claude-desktop",
+    "cursor",
+    "slack-approvals",
+    "telegram-approvals",
+    "zero-tunnel",
+    "sqlite",
+    "audit-log",
+    "express-middleware",
+    "local-first",
+    "gateway",
     "access-control",
-    "audit",
-    "approval"
+    "approval",
+    "prompt-injection"
   ],
   "author": "Montweel <support@montweel.com> (https://montweel.com)",
   "license": "SEE LICENSE IN TERMS.md",

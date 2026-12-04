@@ -1,0 +1,103 @@
+import type { Db } from "./db";
+/**
+ * Tamper-evident, hash-chained audit ledger over agent_logs.
+ *
+ *   row_hash = SHA-256( prev_hash || "\n" || canonical JSON of
+ *                [id, timestamp, caller, route, decision, redacted_payload, amount, workspace_id,
+ *                 action_id, user_agent, shadow, original_payload, modified_payload] )
+ *
+ *   caller           = agent_key | caller_ip
+ *   route            = "<METHOD> <path>"
+ *   decision         = status (ALLOWED, BLOCKED, QUEUED, APPROVED, ...)
+ *   redacted_payload = detail + request_snapshot (both redacted before they were stored)
+ *
+ * Compliance attribution (v2.1): when a row has end_user, approved_by or response_payload, the
+ * canonical array gets a 14th element [end_user, approved_by, response_payload]. Rows without
+ * them hash exactly as before, so a ledger sealed by an older version still verifies. When the end
+ * user was vouched for by the identity proxy (end_user_verified = 1), `true` is appended to that
+ * element, so turning an agent-claimed user into a "verified" one breaks the chain.
+ *
+ * Response capture: an ALLOWED row is written BEFORE the request is forwarded (fail-closed), so its
+ * response arrives later. Such a row is written with response_pending = 1; the sealer stops at it
+ * (rows are always sealed in id order) until the response lands or RESPONSE_CAPTURE_GRACE_MS
+ * passes, after which it is sealed without one and a late response is dropped.
+ *
+ * prev_hash of the first row is 64 zeros (or the retention checkpoint, below). Editing any field
+ * of any row changes its hash; deleting a row breaks the next row's prev_hash link; deleting rows
+ * from the end is caught by the stored head; truncating old rows is only allowed through the
+ * retention checkpoint, which records the hash of the last row removed.
+ *
+ * Sealing is a deterministic function of the previous sealed row and the row itself, so any
+ * number of gateway processes sharing one SQLite file can seal concurrently and always compute
+ * identical values (each UPDATE is conditional on the row still being unsealed). Rows are written
+ * unsealed by the request path (no extra latency, no lock) and sealed within about a second.
+ *
+ * Limits (also in the README): an attacker with write access to the database file can rewrite the
+ * whole chain AND the head. To make that detectable too, the head hash is included in the daily
+ * digest sent to your phone / Slack: an off-box copy of the chain's state.
+ */
+export declare const GENESIS_HASH: string;
+export interface LedgerRow {
+    id: number;
+    timestamp: string;
+    method: string;
+    path: string;
+    status: string;
+    user_agent: string | null;
+    agent_key: string | null;
+    action_id: number | null;
+    caller_ip: string | null;
+    detail: string | null;
+    amount: number | null;
+    workspace_id: number | null;
+    shadow: string | null;
+    request_snapshot: string | null;
+    original_payload: string | null;
+    modified_payload: string | null;
+    end_user: string | null;
+    end_user_verified: number | null;
+    approved_by: string | null;
+    response_payload: string | null;
+    /** Not hashed: 1 while the row waits for its response (see the header comment). */
+    response_pending: number | null;
+    prev_hash: string | null;
+    row_hash: string | null;
+}
+type Attribution = "end_user" | "end_user_verified" | "approved_by" | "response_payload";
+type HashInput = Omit<LedgerRow, "prev_hash" | "row_hash" | "response_pending" | Attribution> & Partial<Pick<LedgerRow, Attribution>>;
+export declare function computeRowHash(prevHash: string, r: HashInput): string;
+export interface ChainPoint {
+    id: number;
+    hash: string;
+}
+export interface VerifyReport {
+    ok: boolean;
+    /** Rows whose hash and link were checked. */
+    checked: number;
+    /** Newest rows not sealed yet (written in the last moment); not a failure. */
+    unsealed: number;
+    firstId: number | null;
+    lastId: number | null;
+    /** Hash of the newest verified row: write it down / it is in the daily digest. */
+    headHash: string;
+    checkpoint: ChainPoint | null;
+    storedHead: ChainPoint | null;
+    /** First row where verification failed. */
+    brokenAt: number | null;
+    reason: string | null;
+    verifiedAt: string;
+}
+export interface AuditLedger {
+    /** Seal soon (debounced). Called after every audit insert. */
+    kick(): void;
+    /** Seals every unsealed row now. Resolves with how many rows were sealed. */
+    sealPending(): Promise<number>;
+    verify(): Promise<VerifyReport>;
+    /** Deletes all but the newest `keep` rows, recording a checkpoint first. Only sealed rows are removed. */
+    prune(keep: number): Promise<number>;
+    head(): Promise<ChainPoint | null>;
+    start(intervalMs?: number): void;
+    stop(): void;
+}
+export declare function createAuditLedger(db: Db): AuditLedger;
+export {};

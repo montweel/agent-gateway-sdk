@@ -3,12 +3,21 @@
 *.key
 .env
 .env.*
+!.env.example
 mont-state.json
 
 # --- Runtime state & generated secrets ---
 config.json
 rules.json
+# Starter rules shipped with the examples (no secrets; runtime data lives in each user's --data-dir)
+!examples/*/rules.json
 logs.db*
+*.sqlite
+*.sqlite3
+*.sqlite-*
+.mont-data/
+*.pem
+servers.generated.json
 *.db
 *.db-wal
 *.db-shm

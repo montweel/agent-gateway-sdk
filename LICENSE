@@ -1,0 +1,83 @@
+Montweel Software License
+Copyright (c) 2026 Montweel (https://montweel.com). All rights reserved.
+
+This license covers the Mont SDK, Gateway and Dashboard, distributed as the
+"agent-gateway-sdk" npm package, the ghcr.io/montweel/agent-gateway container
+image and this repository (the "Software"). It is to be read together with the
+Terms of Use in TERMS.md (the "Terms"), which form part of this license. If this
+file and the Terms ever conflict, the Terms prevail.
+
+1. Community Edition grant
+
+   Subject to this license and the Terms, Montweel grants you a free,
+   non-exclusive, non-transferable, non-sublicensable, revocable right to
+   install, run and self-host the Software and to use its Community Edition
+   features on infrastructure you control.
+
+2. Pro and Agency features
+
+   Features designated Pro or Agency (including any feature unlocked by a trial
+   key) may be used only with a valid, unexpired license key issued by Montweel
+   (https://montweel.com), and only within the limits of that key and its plan.
+   You must not bypass, disable, remove, modify, forge or otherwise tamper with
+   license key checks, license enforcement, plan limits or any other technical
+   measure that controls access to Pro or Agency features, and you must not
+   help anyone else do so.
+
+3. Restrictions
+
+   Except as expressly permitted by this license, the Terms or a separate
+   written agreement with Montweel, you must not sell, resell, sublicense or
+   redistribute the Software, nor remove or alter any copyright, trademark,
+   license or attribution notice in it.
+
+4. Intellectual property
+
+   All copyrights, trademarks, trade secrets, patents and other intellectual
+   property rights in the Software and in the Mont name and logo remain the
+   exclusive property of Montweel. No rights are granted except the limited
+   right to use the Software under this license, the Terms and your applicable
+   license key.
+
+5. Third-party components
+
+   The Software incorporates open-source components (such as Node.js, Express
+   and SQLite) licensed under their own respective licenses. Those licenses
+   continue to apply to those components, and nothing in this license
+   restricts your rights under them.
+
+6. Disclaimer of warranty
+
+   THE SOFTWARE IS PROVIDED STRICTLY "AS IS" AND "AS AVAILABLE", WITHOUT
+   WARRANTIES OF ANY KIND, WHETHER EXPRESS, IMPLIED OR STATUTORY, INCLUDING
+   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE OR NON-INFRINGEMENT.
+   NEITHER THE COMMUNITY EDITION NOR ANY COMMERCIAL LICENSE INCLUDES A SERVICE
+   LEVEL AGREEMENT, UPTIME GUARANTEE OR COMMITMENT TO PROVIDE UPDATES.
+
+7. Limitation of liability
+
+   YOU ASSUME FULL RESPONSIBILITY FOR CONFIGURING, DEPLOYING, SECURING AND
+   MONITORING THE SOFTWARE. UNDER NO CIRCUMSTANCES SHALL MONTWEEL, ITS CREATOR
+   OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+   CONSEQUENTIAL OR PUNITIVE DAMAGES, INCLUDING UNAUTHORIZED API ACCESS,
+   SECURITY BREACHES, PROMPT INJECTION BYPASSES, DATA LOSS, RUNAWAY UPSTREAM
+   API CHARGES, FINANCIAL LOSSES OR BUSINESS INTERRUPTION, ARISING FROM THE
+   DEPLOYMENT OR USE OF THE SOFTWARE. WHERE LIABILITY CANNOT BE COMPLETELY
+   EXCLUDED, TOTAL CUMULATIVE LIABILITY SHALL NEVER EXCEED THE LESSER OF THE
+   AMOUNT YOU ACTUALLY PAID FOR THE LICENSE IN THE PRECEDING THREE (3) MONTHS
+   OR USD $30.00.
+
+8. Termination
+
+   Your rights under this license end automatically if you breach it or the
+   Terms. Pro and Agency rights also end when your license key expires or is
+   no longer valid.
+
+9. Governing law
+
+   This license is governed by the laws of India. The courts at Pune,
+   Maharashtra, India have exclusive jurisdiction over any dispute arising out
+   of or relating to this license or the Software, as set out in the Terms.
+
+Terms of Use: TERMS.md (https://montweel.com/TERMS.md)
+Licensing and support: support@montweel.com

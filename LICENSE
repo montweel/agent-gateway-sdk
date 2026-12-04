@@ -1,83 +1,95 @@
-Montweel Software License
-Copyright (c) 2026 Montweel (https://montweel.com). All rights reserved.
+Copyright (c) 2026 Montweel
 
-This license covers the Mont SDK, Gateway and Dashboard, distributed as the
-"agent-gateway-sdk" npm package, the ghcr.io/montweel/agent-gateway container
-image and this repository (the "Software"). It is to be read together with the
-Terms of Use in TERMS.md (the "Terms"), which form part of this license. If this
-file and the Terms ever conflict, the Terms prevail.
+Elastic License 2.0
 
-1. Community Edition grant
+URL: https://www.elastic.co/licensing/elastic-license
 
-   Subject to this license and the Terms, Montweel grants you a free,
-   non-exclusive, non-transferable, non-sublicensable, revocable right to
-   install, run and self-host the Software and to use its Community Edition
-   features on infrastructure you control.
+## Acceptance
 
-2. Pro and Agency features
+By using the software, you agree to all of the terms and conditions below.
 
-   Features designated Pro or Agency (including any feature unlocked by a trial
-   key) may be used only with a valid, unexpired license key issued by Montweel
-   (https://montweel.com), and only within the limits of that key and its plan.
-   You must not bypass, disable, remove, modify, forge or otherwise tamper with
-   license key checks, license enforcement, plan limits or any other technical
-   measure that controls access to Pro or Agency features, and you must not
-   help anyone else do so.
+## Copyright License
 
-3. Restrictions
+The licensor grants you a non-exclusive, royalty-free, worldwide,
+non-sublicensable, non-transferable license to use, copy, distribute, make
+available, and prepare derivative works of the software, in each case subject to
+the limitations and conditions below.
 
-   Except as expressly permitted by this license, the Terms or a separate
-   written agreement with Montweel, you must not sell, resell, sublicense or
-   redistribute the Software, nor remove or alter any copyright, trademark,
-   license or attribution notice in it.
+## Limitations
 
-4. Intellectual property
+You may not provide the software to third parties as a hosted or managed
+service, where the service provides users with access to any substantial set of
+the features or functionality of the software.
 
-   All copyrights, trademarks, trade secrets, patents and other intellectual
-   property rights in the Software and in the Mont name and logo remain the
-   exclusive property of Montweel. No rights are granted except the limited
-   right to use the Software under this license, the Terms and your applicable
-   license key.
+You may not move, change, disable, or circumvent the license key functionality
+in the software, and you may not remove or obscure any functionality in the
+software that is protected by the license key.
 
-5. Third-party components
+You may not alter, remove, or obscure any licensing, copyright, or other notices
+of the licensor in the software. Any use of the licensor’s trademarks is subject
+to applicable law.
 
-   The Software incorporates open-source components (such as Node.js, Express
-   and SQLite) licensed under their own respective licenses. Those licenses
-   continue to apply to those components, and nothing in this license
-   restricts your rights under them.
+## Patents
 
-6. Disclaimer of warranty
+The licensor grants you a license, under any patent claims the licensor can
+license, or becomes able to license, to make, have made, use, sell, offer for
+sale, import and have imported the software, in each case subject to the
+limitations and conditions in this license. This license does not cover any
+patent claims that you cause to be infringed by modifications or additions to
+the software. If you or your company make any written claim that the software
+infringes or contributes to infringement of any patent, your patent license for
+the software granted under these terms ends immediately. If your company makes
+such a claim, your patent license ends immediately for work on behalf of your
+company.
 
-   THE SOFTWARE IS PROVIDED STRICTLY "AS IS" AND "AS AVAILABLE", WITHOUT
-   WARRANTIES OF ANY KIND, WHETHER EXPRESS, IMPLIED OR STATUTORY, INCLUDING
-   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE OR NON-INFRINGEMENT.
-   NEITHER THE COMMUNITY EDITION NOR ANY COMMERCIAL LICENSE INCLUDES A SERVICE
-   LEVEL AGREEMENT, UPTIME GUARANTEE OR COMMITMENT TO PROVIDE UPDATES.
+## Notices
 
-7. Limitation of liability
+You must ensure that anyone who gets a copy of any part of the software from you
+also gets a copy of these terms.
 
-   YOU ASSUME FULL RESPONSIBILITY FOR CONFIGURING, DEPLOYING, SECURING AND
-   MONITORING THE SOFTWARE. UNDER NO CIRCUMSTANCES SHALL MONTWEEL, ITS CREATOR
-   OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
-   CONSEQUENTIAL OR PUNITIVE DAMAGES, INCLUDING UNAUTHORIZED API ACCESS,
-   SECURITY BREACHES, PROMPT INJECTION BYPASSES, DATA LOSS, RUNAWAY UPSTREAM
-   API CHARGES, FINANCIAL LOSSES OR BUSINESS INTERRUPTION, ARISING FROM THE
-   DEPLOYMENT OR USE OF THE SOFTWARE. WHERE LIABILITY CANNOT BE COMPLETELY
-   EXCLUDED, TOTAL CUMULATIVE LIABILITY SHALL NEVER EXCEED THE LESSER OF THE
-   AMOUNT YOU ACTUALLY PAID FOR THE LICENSE IN THE PRECEDING THREE (3) MONTHS
-   OR USD $30.00.
+If you modify the software, you must include in any modified copies of the
+software prominent notices stating that you have modified the software.
 
-8. Termination
+## No Other Rights
 
-   Your rights under this license end automatically if you breach it or the
-   Terms. Pro and Agency rights also end when your license key expires or is
-   no longer valid.
+These terms do not imply any licenses other than those expressly granted in
+these terms.
 
-9. Governing law
+## Termination
 
-   This license is governed by the laws of India. The courts at Pune,
-   Maharashtra, India have exclusive jurisdiction over any dispute arising out
-   of or relating to this license or the Software, as set out in the Terms.
+If you use the software in violation of these terms, such use is not licensed,
+and your licenses will automatically terminate. If the licensor provides you
+with a notice of your violation, and you cease all violation of this license no
+later than 30 days after you receive that notice, your licenses will be
+reinstated retroactively. However, if you violate these terms after such
+reinstatement, any additional violation of these terms will cause your licenses
+to terminate automatically and permanently.
 
-Terms of Use: TERMS.md (https://montweel.com/TERMS.md)
-Licensing and support: support@montweel.com
+## No Liability
+
+*As far as the law allows, the software comes as is, without any warranty or
+condition, and the licensor will not be liable to you for any damages arising
+out of these terms or the use or nature of the software, under any kind of
+legal claim.*
+
+## Definitions
+
+The **licensor** is the entity offering these terms, and the **software** is the
+software the licensor makes available under these terms, including any portion
+of it.
+
+**you** refers to the individual or entity agreeing to these terms.
+
+**your company** is any legal entity, sole proprietorship, or other kind of
+organization that you work for, plus all organizations that have control over,
+are under the control of, or are under common control with that
+organization. **control** means ownership of substantially all the assets of an
+entity, or the power to direct its management and policies by vote, contract, or
+otherwise. Control can be direct or indirect.
+
+**your licenses** are all the licenses granted to you for the software under
+these terms.
+
+**use** means anything you do with the software requiring one of your licenses.
+
+**trademark** means trademarks, service marks, and similar rights.

@@ -56,7 +56,7 @@
     "prompt-injection"
   ],
   "author": "Montweel <support@montweel.com> (https://montweel.com)",
-  "license": "SEE LICENSE IN LICENSE",
+  "license": "Elastic-2.0",
   "type": "commonjs",
   "engines": {
     "node": ">=20.17.0"

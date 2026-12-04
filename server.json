@@ -3,7 +3,7 @@
   "name": "io.github.montweel/agent-gateway-sdk",
   "title": "Mont Agent Gateway",
   "description": "Fail-closed MCP firewall proxy: allow/block/approve tool calls, phone approvals, hash-chained audit",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "websiteUrl": "https://montweel.com",
   "repository": {
     "url": "https://github.com/montweel/agent-gateway-sdk",
@@ -14,7 +14,7 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "agent-gateway-sdk",
-      "version": "2.2.0",
+      "version": "2.2.1",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"
@@ -62,14 +62,20 @@
     },
     {
       "registryType": "oci",
-      "identifier": "ghcr.io/montweel/agent-gateway:2.2.0",
+      "identifier": "ghcr.io/montweel/agent-gateway:2.2.1",
       "runtimeHint": "docker",
       "transport": {
         "type": "stdio"
       },
       "runtimeArguments": [
-        { "type": "positional", "value": "-i" },
-        { "type": "positional", "value": "--rm" },
+        {
+          "type": "positional",
+          "value": "-i"
+        },
+        {
+          "type": "positional",
+          "value": "--rm"
+        },
         {
           "type": "named",
           "name": "-v",
@@ -78,9 +84,19 @@
         }
       ],
       "packageArguments": [
-        { "type": "positional", "value": "mcp-stdio" },
-        { "type": "named", "name": "--data-dir", "value": "/data" },
-        { "type": "positional", "value": "--" },
+        {
+          "type": "positional",
+          "value": "mcp-stdio"
+        },
+        {
+          "type": "named",
+          "name": "--data-dir",
+          "value": "/data"
+        },
+        {
+          "type": "positional",
+          "value": "--"
+        },
         {
           "type": "positional",
           "valueHint": "upstream_mcp_command",

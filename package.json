@@ -1,6 +1,6 @@
 {
   "name": "agent-gateway-sdk",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "description": "Fail-closed firewall for AI agents: MCP proxy + Express middleware with human approvals, spending budgets and a hash-chained SQLite audit log. Use is governed by TERMS.md.",
   "mcpName": "io.github.montweel/agent-gateway-sdk",
   "main": "dist/gateway.js",

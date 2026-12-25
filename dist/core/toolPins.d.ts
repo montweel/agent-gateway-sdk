@@ -1,4 +1,5 @@
 import type { GatewayContext } from "./context";
+import type { Db } from "./db";
 import type { McpSecurityConfig } from "./types";
 import type { Caller } from "./pendingQueue";
 import type { Finding } from "./toolScanner";
@@ -109,6 +110,17 @@ export interface ToolPins {
     filterList(info: ToolListInfo, tools: unknown[]): Promise<unknown[]>;
     forCall(serverId: string | null, toolName: string): Promise<CallPin>;
 }
+/**
+ * What forCall() needs from SQLite: the tool's pin, or for a tool without one, how many the server has.
+ * Cluster workers answer from memory until the primary says that a pin changed.
+ */
+export interface PinLookup {
+    row: PinRow | undefined;
+    /** Pins of this server; 0 when there is a row. */
+    count: number;
+}
+export type PinReader = (serverId: string, toolName: string) => Promise<PinLookup>;
+export declare function readPin(db: Db, serverId: string, toolName: string): Promise<PinLookup>;
 type PinDeps = Pick<GatewayContext, "db" | "redactor" | "dbTimeoutMs" | "ledger">;
 export declare function getPin(db: PinDeps["db"], serverId: string, toolName: string): Promise<PinRow | undefined>;
 export declare function listPins(db: PinDeps["db"]): Promise<PinRow[]>;
@@ -117,5 +129,5 @@ export declare function listPins(db: PinDeps["db"]): Promise<PinRow[]>;
  * of at least 12 characters), so a change made after the reviewer saw the diff is not approved.
  */
 export declare function approvePin(deps: PinDeps, serverId: string, toolName: string, hash: string, actor: string, approvedBy: string): Promise<ApproveResult>;
-export declare function createToolPins(ctx: GatewayContext): ToolPins;
+export declare function createToolPins(ctx: GatewayContext, read?: PinReader): ToolPins;
 export {};

@@ -81,14 +81,14 @@ export function createApprovalCallbackRouter(ctx: GatewayContext): Router {
   /** Verifies a link and loads its action. Sends the error page and returns null on any failure. */
   async function authorize(req: Request, res: Response, f: LinkFields): Promise<PendingRow | "test" | null> {
     const ipKey = `callback:${bucketIp(req.ip ?? req.socket.remoteAddress ?? "unknown")}`;
-    const lock = ctx.limiters.checkLoginLockout(ipKey, CALLBACK_MAX_FAILURES);
+    const lock = await ctx.shared.checkLoginLockout(ipKey, CALLBACK_MAX_FAILURES);
     if (lock.locked) {
       res.setHeader("Retry-After", String(lock.retryAfterSec));
       page(res, 429, "Too many attempts", `<h1 class="bad">Too many invalid links</h1><p>Try again in ${lock.retryAfterSec} seconds.</p>`);
       return null;
     }
     if (f.decision === null || !Number.isInteger(f.id) || f.id < 0) {
-      ctx.limiters.recordLoginFailure(ipKey);
+      ctx.shared.recordLoginFailure(ipKey);
       page(res, 400, "Invalid link", `<h1 class="bad">Invalid link</h1><p>This approval link is malformed.</p>`);
       return null;
     }
@@ -103,7 +103,7 @@ export function createApprovalCallbackRouter(ctx: GatewayContext): Router {
     const row = await ctx.db.get<PendingRow>("SELECT * FROM pending_actions WHERE id = ?", [f.id]);
     const verdict = verifyApprovalLink(secret, { id: f.id, decision: f.decision, exp: f.exp, queuedAt: row?.timestamp ?? "" }, f.sig);
     if (!row || !verdict.ok) {
-      if (!verdict.ok && verdict.reason !== "expired") ctx.limiters.recordLoginFailure(ipKey);
+      if (!verdict.ok && verdict.reason !== "expired") ctx.shared.recordLoginFailure(ipKey);
       const msg = !verdict.ok && verdict.reason === "expired" ? "This approval link has expired." : "This approval link is not valid.";
       page(res, 403, "Link rejected", `<h1 class="bad">Link rejected</h1><p>${msg}</p><p class="muted">Open the admin console to decide this request.</p>`);
       return null;

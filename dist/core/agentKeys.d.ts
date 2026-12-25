@@ -25,5 +25,7 @@ export interface AgentKeyStore {
         createdAt: string;
     }>;
     remove(id: number): Promise<boolean>;
+    /** Forget verified keys (another process created or revoked one). */
+    invalidate(): void;
 }
 export declare function createAgentKeyStore(db: Db): AgentKeyStore;

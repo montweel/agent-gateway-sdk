@@ -32,15 +32,16 @@ export function ownerAlive(owner: string | null): boolean {
 /**
  * Held MCP calls whose owning process has died can never be executed: expire (PENDING) or
  * fail (EXECUTING) them. Calls held by other live processes sharing this database are left alone.
+ * `dead`: only the calls of that owner, which the caller knows is gone (a cluster worker).
  */
-export async function reapOrphanedMcp(db: Db, selfId: string): Promise<number> {
+export async function reapOrphanedMcp(db: Db, selfId: string, dead?: string): Promise<number> {
   const rows = await db.all<{ id: number; status: string; owner: string | null }>(
     "SELECT id, status, owner FROM pending_actions WHERE kind = 'mcp' AND status IN ('PENDING', 'EXECUTING')"
   );
   let reaped = 0;
   for (const r of rows) {
     // Our own rows cannot exist yet at startup; any other live owner keeps its calls.
-    if (r.owner !== selfId && ownerAlive(r.owner)) continue;
+    if (dead !== undefined ? r.owner !== dead : r.owner !== selfId && ownerAlive(r.owner)) continue;
     if (r.status === "PENDING") {
       await db.run(
         "UPDATE pending_actions SET status = 'EXPIRED', encrypted_payload = NULL, response_preview = ? WHERE id = ? AND status = 'PENDING'",

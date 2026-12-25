@@ -19,6 +19,8 @@ export interface RulesStore {
         rule: Rule;
     } | undefined;
     save(rules: Rules): void;
+    /** Look at the file again on the next lookup (it only matters with `recheckMs`). */
+    invalidate(): void;
 }
 interface Pattern {
     key: string;
@@ -40,7 +42,8 @@ export declare function lookupInRules(rules: Rules, patterns: Pattern[], method:
  * are dropped (= default deny); rules whose policies / guards cannot be trusted load as BLOCK.
  */
 export declare function parseRulesObject(raw: unknown): Rules;
-export declare function createRulesStore(rulesPath: string): RulesStore;
+/** `recheckMs`: see createFileCache. */
+export declare function createRulesStore(rulesPath: string, recheckMs?: number): RulesStore;
 /** Compiles patterns for an arbitrary rules object (presets preview / tests). */
 export declare function matcherFor(rules: Rules): (method: string, endpoint: string) => {
     key: string;

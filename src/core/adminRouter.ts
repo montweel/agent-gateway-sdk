@@ -17,6 +17,7 @@ import { registerWorkspaceRoutes } from "./routes/workspaceRoutes";
 import { registerAuditRoutes } from "./routes/auditRoutes";
 import { registerComplianceRoutes } from "./routes/complianceRoutes";
 import { registerToolRoutes } from "./routes/toolRoutes";
+import { registerClusterRoutes } from "./routes/clusterRoutes";
 
 /**
  * Admin API. Mount it BEFORE the gateway so it is never intercepted.
@@ -64,6 +65,7 @@ export function createAdminRouter(ctx: GatewayContext): Router {
   registerAuditRoutes(router, ctx);
   registerComplianceRoutes(router, ctx);
   registerToolRoutes(router, ctx);
+  registerClusterRoutes(router, ctx);
 
   router.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     sendCaughtError(res, err);

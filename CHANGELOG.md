@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Multi-core cluster mode (Pro and Agency).** `start` and `mcp-http` take `--workers <n|auto>` (or `MONT_WORKERS`, or `"workers"` in `config.json`). Worker processes share the port and do the parsing, policy, tool-scanning and DLP work. One primary process owns `logs.db`, rate limits, budgets, approvals, notifications and the admin console, so nothing drifts between workers. Without a license, asking for more than one worker ends with exit code 1. The default is still one process, on every plan.
+- **Worker health.** `GET /api/agent-admin/cluster`, gauges in `/metrics`, and an indicator in the dashboard header.
+- **Cluster benchmark.** Run `npm run benchmark:cluster` in a clone of the repository.
+
 ## v2.3.0
 
 ### Before you upgrade

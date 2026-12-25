@@ -22,6 +22,7 @@ export function registerMetricsRoutes(router: Router, ctx: GatewayContext): void
       );
       const pending = await db.get<{ count: number }>("SELECT COUNT(*) AS count FROM pending_actions WHERE status = 'PENDING'");
 
+      const cluster = ctx.cluster?.();
       const lines = [
         "# HELP agent_gateway_requests_total Requests handled by the gateway, by outcome (retained audit window).",
         "# TYPE agent_gateway_requests_total gauge",
@@ -29,6 +30,17 @@ export function registerMetricsRoutes(router: Router, ctx: GatewayContext): void
         "# HELP agent_gateway_pending_approvals Actions waiting for human approval.",
         "# TYPE agent_gateway_pending_approvals gauge",
         `agent_gateway_pending_approvals ${pending?.count ?? 0}`,
+        ...(cluster
+          ? [
+              "# HELP agent_gateway_workers Worker processes (--workers): configured, and serving traffic now.",
+              "# TYPE agent_gateway_workers gauge",
+              `agent_gateway_workers{state="configured"} ${cluster.workers}`,
+              `agent_gateway_workers{state="ready"} ${cluster.ready}`,
+              "# HELP agent_gateway_worker_restarts_total Worker processes replaced after a crash.",
+              "# TYPE agent_gateway_worker_restarts_total counter",
+              `agent_gateway_worker_restarts_total ${cluster.list.reduce((n, w) => n + w.restarts, 0)}`,
+            ]
+          : []),
         "",
       ];
       res.type("text/plain; version=0.0.4").send(lines.join("\n"));

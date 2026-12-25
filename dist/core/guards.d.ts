@@ -1,5 +1,5 @@
 import type { GatewayContext } from "./context";
-import type { Rule } from "./types";
+import type { BudgetSpec, DedupeSpec, Rule } from "./types";
 export { validateBudget, validateDedupe } from "./policy";
 import type { PolicyDecision } from "./policy";
 /**
@@ -32,6 +32,19 @@ export interface GuardSession {
     /** Always call (finally). Releases the per-rule lock. */
     release(): void;
 }
+/** What a guard needs to know about one request: the rule's limits and the few values they look at. */
+export interface GuardInput {
+    ruleKey: string;
+    decision: PolicyDecision;
+    budget: BudgetSpec | null;
+    dedupe: DedupeSpec | null;
+    /** SHA-256 over the dedupe fields; null when they cannot identify the action. */
+    fingerprint: string | null;
+    /** The budget field's value; null when it is missing or not a usable number. */
+    amount: number | null;
+    callerId: string;
+    dryRun: boolean;
+}
 export interface BudgetUsage {
     ruleKey: string;
     workspaceId: number;
@@ -51,6 +64,8 @@ export interface Guards {
      * `dryRun` (monitor mode) only changes the wording of the budget alert.
      */
     evaluate(ruleKey: string | null, rule: Rule | null, decision: PolicyDecision, body: unknown, callerId: string, dryRun?: boolean): Promise<GuardSession>;
+    /** evaluate() for values already taken from the body (cluster workers send only those to the primary). */
+    open(input: GuardInput): Promise<GuardSession>;
     /** Spend from a human-approved request counts toward the budget too. */
     recordApproved(ruleKey: string, rule: Rule, body: unknown, actionId: number, callerId: string): Promise<void>;
     /** Budgets of one workspace, or of every workspace when omitted. */
@@ -66,4 +81,7 @@ export declare function callerIdOf(caller: {
     agentKeyId: number | null;
     ip: string;
 }): string;
+/** Null when no guard applies: the decision stands and nothing needs to be locked or recorded. */
+export declare function guardInput(ruleKey: string | null, rule: Rule | null, decision: PolicyDecision, body: unknown, callerId: string, dryRun: boolean): GuardInput | null;
+export declare const unguarded: (decision: PolicyDecision) => GuardSession;
 export declare function createGuards(ctx: GatewayContext): Guards;

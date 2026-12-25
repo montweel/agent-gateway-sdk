@@ -9,5 +9,6 @@ export declare function ownerAlive(owner: string | null): boolean;
 /**
  * Held MCP calls whose owning process has died can never be executed: expire (PENDING) or
  * fail (EXECUTING) them. Calls held by other live processes sharing this database are left alone.
+ * `dead`: only the calls of that owner, which the caller knows is gone (a cluster worker).
  */
-export declare function reapOrphanedMcp(db: Db, selfId: string): Promise<number>;
+export declare function reapOrphanedMcp(db: Db, selfId: string, dead?: string): Promise<number>;

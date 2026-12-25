@@ -188,6 +188,11 @@ export interface GatewayConfig {
    * MONT_MODE override it without appearing here: ask ctx.policyMode for the effective mode.
    */
   mode?: PolicyMode;
+  /**
+   * Worker processes for the CLI's `start` and `mcp-http` (default 1). More than one needs a Pro or
+   * Agency license. --workers and MONT_WORKERS override it. Express middleware ignores it.
+   */
+  workers?: number | "auto";
   targetUrl: string;
   rateLimitPerMinute: number;
   /** When true, /api/* requests need a valid agent key (x-agent-key or Bearer agk_...). */

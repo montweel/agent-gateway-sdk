@@ -58,6 +58,20 @@ export interface GuardSession {
   release(): void;
 }
 
+/** What a guard needs to know about one request: the rule's limits and the few values they look at. */
+export interface GuardInput {
+  ruleKey: string;
+  decision: PolicyDecision;
+  budget: BudgetSpec | null;
+  dedupe: DedupeSpec | null;
+  /** SHA-256 over the dedupe fields; null when they cannot identify the action. */
+  fingerprint: string | null;
+  /** The budget field's value; null when it is missing or not a usable number. */
+  amount: number | null;
+  callerId: string;
+  dryRun: boolean;
+}
+
 export interface BudgetUsage {
   ruleKey: string;
   workspaceId: number;
@@ -78,6 +92,8 @@ export interface Guards {
    * `dryRun` (monitor mode) only changes the wording of the budget alert.
    */
   evaluate(ruleKey: string | null, rule: Rule | null, decision: PolicyDecision, body: unknown, callerId: string, dryRun?: boolean): Promise<GuardSession>;
+  /** evaluate() for values already taken from the body (cluster workers send only those to the primary). */
+  open(input: GuardInput): Promise<GuardSession>;
   /** Spend from a human-approved request counts toward the budget too. */
   recordApproved(ruleKey: string, rule: Rule, body: unknown, actionId: number, callerId: string): Promise<void>;
   /** Budgets of one workspace, or of every workspace when omitted. */
@@ -93,6 +109,34 @@ export interface Guards {
 export function callerIdOf(caller: { agentKeyId: number | null; ip: string }): string {
   return caller.agentKeyId !== null ? `key:${caller.agentKeyId}` : `ip:${caller.ip}`;
 }
+
+function fingerprintOf(ruleKey: string, spec: DedupeSpec, body: unknown): string | null {
+  const values: unknown[] = [];
+  for (const f of spec.fields) {
+    const r = resolveField({ body, query: {}, headers: {} }, f);
+    if (!r.found || (typeof r.value === "object" && r.value !== null)) return null; // cannot identify the action
+    values.push(r.value);
+  }
+  return crypto.createHash("sha256").update(`${ruleKey}\n${JSON.stringify(values)}`).digest("hex");
+}
+
+/** Null when no guard applies: the decision stands and nothing needs to be locked or recorded. */
+export function guardInput(ruleKey: string | null, rule: Rule | null, decision: PolicyDecision, body: unknown, callerId: string, dryRun: boolean): GuardInput | null {
+  if (!ruleKey || !rule || (!rule.budget && !rule.dedupe) || decision.mode === "BLOCK") return null;
+  const amount = rule.budget ? resolveField({ body, query: {}, headers: {} }, rule.budget.field) : null;
+  return {
+    ruleKey,
+    decision,
+    budget: rule.budget ?? null,
+    dedupe: rule.dedupe ?? null,
+    fingerprint: rule.dedupe ? fingerprintOf(ruleKey, rule.dedupe, body) : null,
+    amount: amount?.found && typeof amount.value === "number" && Number.isFinite(amount.value) && amount.value >= 0 ? amount.value : null,
+    callerId,
+    dryRun,
+  };
+}
+
+export const unguarded = (decision: PolicyDecision): GuardSession => ({ decision, reason: null, commit: async () => undefined, release: () => undefined });
 
 export function createGuards(ctx: GatewayContext): Guards {
   const locks = new Map<string, Promise<void>>();
@@ -115,16 +159,6 @@ export function createGuards(ctx: GatewayContext): Guards {
     };
   }
 
-  function fingerprintOf(ruleKey: string, spec: DedupeSpec, body: unknown): string | null {
-    const values: unknown[] = [];
-    for (const f of spec.fields) {
-      const r = resolveField({ body, query: {}, headers: {} }, f);
-      if (!r.found || (typeof r.value === "object" && r.value !== null)) return null; // cannot identify the action
-      values.push(r.value);
-    }
-    return crypto.createHash("sha256").update(`${ruleKey}\n${JSON.stringify(values)}`).digest("hex");
-  }
-
   async function spent(ruleKey: string, spec: BudgetSpec, callerId: string | null): Promise<number> {
     const since = Date.now() - spec.windowMinutes * 60_000;
     const row = await timed(
@@ -138,21 +172,21 @@ export function createGuards(ctx: GatewayContext): Guards {
   }
 
   async function evaluate(ruleKey: string | null, rule: Rule | null, decision: PolicyDecision, body: unknown, callerId: string, dryRun = false): Promise<GuardSession> {
-    const passthrough: GuardSession = { decision, reason: null, commit: async () => undefined, release: () => undefined };
-    if (!ruleKey || !rule || (!rule.budget && !rule.dedupe) || decision.mode === "BLOCK") return passthrough;
+    const input = guardInput(ruleKey, rule, decision, body, callerId, dryRun);
+    return input ? open(input) : unguarded(decision);
+  }
 
+  async function open({ ruleKey, decision, budget, dedupe, fingerprint, amount, callerId, dryRun }: GuardInput): Promise<GuardSession> {
     const release = await lock(ruleKey);
     try {
       let current: PolicyDecision = decision;
       let reason: string | null = null;
-      let fingerprint: string | null = null;
       let spendAmount: number | null = null;
 
       // ---- duplicate protection ----
-      if (rule.dedupe) {
-        fingerprint = fingerprintOf(ruleKey, rule.dedupe, body);
+      if (dedupe) {
         if (fingerprint) {
-          const since = Date.now() - rule.dedupe.windowMinutes * 60_000;
+          const since = Date.now() - dedupe.windowMinutes * 60_000;
           // A duplicate of something allowed, waiting, executing or executed. Rejected / expired
           // attempts do not count, so a legitimately retried action is not refused forever.
           const dup = await timed(
@@ -166,25 +200,24 @@ export function createGuards(ctx: GatewayContext): Guards {
             "duplicate lookup"
           );
           if (dup) {
-            current = { mode: rule.dedupe.onDuplicate, matched: "duplicate" };
-            reason = `Duplicate of an action already sent in the last ${rule.dedupe.windowMinutes} minutes (${rule.dedupe.fields.join(", ")}).`;
+            current = { mode: dedupe.onDuplicate, matched: "duplicate" };
+            reason = `Duplicate of an action already sent in the last ${dedupe.windowMinutes} minutes (${dedupe.fields.join(", ")}).`;
           }
         }
       }
 
       // ---- spending budget (only for what would run without a human) ----
-      if (rule.budget && current.mode === "ALLOW") {
-        const spec = rule.budget;
-        const amount = resolveField({ body, query: {}, headers: {} }, spec.field);
-        if (!amount.found || typeof amount.value !== "number" || !Number.isFinite(amount.value) || amount.value < 0) {
+      if (budget && current.mode === "ALLOW") {
+        const spec = budget;
+        if (amount === null) {
           // Fail closed: an amount we cannot read cannot be checked against the budget.
           current = { mode: spec.onExceed, matched: "budget" };
           reason = `${spec.field} is missing or not a number, so the spending budget cannot be checked.`;
         } else {
           const used = await spent(ruleKey, spec, spec.per === "caller" ? callerId : null);
-          if (used + amount.value > spec.max) {
+          if (used + amount > spec.max) {
             current = { mode: spec.onExceed, matched: "budget" };
-            reason = `Spending budget reached: ${used} of ${spec.max} used in the last ${spec.windowMinutes} minutes; this request adds ${amount.value}.`;
+            reason = `Spending budget reached: ${used} of ${spec.max} used in the last ${spec.windowMinutes} minutes; this request adds ${amount}.`;
             const wsMatch = /^ws:(\d+)\|(.*)$/.exec(ruleKey);
             const label = wsMatch ? `${wsMatch[2]} (${ctx.workspaces.get(Number(wsMatch[1]))?.name ?? `workspace ${wsMatch[1]}`})` : ruleKey;
             ctx.alerts.event("budget", ruleKey, `Spending budget reached on ${label}`, [
@@ -194,7 +227,7 @@ export function createGuards(ctx: GatewayContext): Guards {
                 : `Requests over budget now ${spec.onExceed === "BLOCK" ? "are blocked" : "need your approval"}.`,
             ]);
           } else {
-            spendAmount = amount.value;
+            spendAmount = amount;
           }
         }
       }
@@ -299,5 +332,5 @@ export function createGuards(ctx: GatewayContext): Guards {
     return `${used} of ${spec.max} already used in the last ${spec.windowMinutes} minutes; this request adds ${amount.value}.`;
   }
 
-  return { evaluate, recordApproved, usage, budgetExceededBy };
+  return { evaluate, open, recordApproved, usage, budgetExceededBy };
 }

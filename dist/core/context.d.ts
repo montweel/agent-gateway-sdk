@@ -6,7 +6,7 @@ import type { ConfigStore } from "./config";
 import type { Db } from "./db";
 import type { LicenseService } from "./license";
 import type { ApprovalBridges, Notifier } from "./notify";
-import type { Limiters } from "./rateLimit";
+import type { Limiters, SharedLimiters } from "./rateLimit";
 import type { RulesStore } from "./rules";
 import type { SettingsStore } from "./settingsStore";
 import type { UserCountCache } from "./userCount";
@@ -20,6 +20,7 @@ import type { AuditLedger } from "./auditLedger";
 import type { PolicyModeResolver } from "./policyMode";
 import type { ToolPins } from "./toolPins";
 import type { WireDlp } from "./wireDlp";
+import type { ClusterInfo } from "../cluster/info";
 /** First-boot owner creation key. Lives in memory only; cleared once an owner exists. */
 export interface SetupState {
     token: string | undefined;
@@ -39,6 +40,8 @@ export interface GatewayContext {
     /** rules.json: the default workspace's rules. Other workspaces' rules live in SQLite (ctx.workspaces). */
     rules: RulesStore;
     limiters: Limiters;
+    /** The limits agent traffic is counted against: `limiters`, or the primary's when this is a cluster worker. */
+    shared: SharedLimiters;
     auth: AuthService;
     agentKeys: AgentKeyStore;
     license: LicenseService;
@@ -72,4 +75,6 @@ export interface GatewayContext {
     ledger: AuditLedger;
     /** v2.3 MCP tool pinning and poisoning detection. */
     toolPins: ToolPins;
+    /** Set in the primary process of a cluster (`--workers`): the state of the workers. */
+    cluster?: () => ClusterInfo;
 }

@@ -119,6 +119,8 @@ export interface McpWaiter {
         ok: boolean;
         preview: string;
     }>;
+    /** Look in SQLite now for a decision made by another process, instead of at the next poll. */
+    look(): void;
 }
 export interface McpGuard {
     check(req: ToolCallRequest): Promise<GuardResult>;

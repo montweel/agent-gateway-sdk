@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { ChevronDown, KeyRound, Lock, LogOut } from 'lucide-react'
 import type { AuthUser } from '../lib/types'
+import { WorkersBadge } from './WorkersBadge'
 
 export function TopBar({
   user,
@@ -52,6 +53,7 @@ export function TopBar({
             {online ? '' : ' (offline)'}
           </span>
         </div>
+        <WorkersBadge />
         {workspaceSlot}
       </div>
 

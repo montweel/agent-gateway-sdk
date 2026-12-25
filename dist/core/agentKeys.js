@@ -9,6 +9,7 @@ function createAgentKeyStore(db) {
     // Keeps the per-request cost at a Map lookup instead of a DB read, and
     // limits last_used_at writes to once a minute per key.
     const cache = new Map();
+    let generation = 0; // a lookup that began before invalidate() must not be cached after it
     function extract(req) {
         const header = req.get(constants_1.AGENT_KEY_HEADER)?.trim();
         if (header)
@@ -36,13 +37,15 @@ function createAgentKeyStore(db) {
             }
             return hit.info;
         }
+        const gen = generation;
         const row = await db.get("SELECT * FROM agent_keys WHERE key_hash = ?", [hash]);
         if (!row) {
             cache.delete(hash);
             return null;
         }
         const info = { id: row.id, name: row.name };
-        cache.set(hash, { info, checkedAt: now, lastWrite: now });
+        if (gen === generation)
+            cache.set(hash, { info, checkedAt: now, lastWrite: now });
         void db
             .run("UPDATE agent_keys SET last_used_at = ? WHERE id = ?", [new Date(now).toISOString(), row.id])
             .catch(() => undefined);
@@ -67,8 +70,12 @@ function createAgentKeyStore(db) {
     }
     async function remove(id) {
         const result = await db.run("DELETE FROM agent_keys WHERE id = ?", [id]);
-        cache.clear(); // a revoked key must stop working immediately
+        invalidate(); // a revoked key must stop working immediately
         return result.changes > 0;
     }
-    return { extract, verify, list, create, remove };
+    function invalidate() {
+        generation += 1;
+        cache.clear();
+    }
+    return { extract, verify, list, create, remove, invalidate };
 }

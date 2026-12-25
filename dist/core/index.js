@@ -5,6 +5,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.createWireScanner = exports.canonicalJson = exports.scanDescriptor = exports.inspectMcpResult = exports.inspectResponseBody = exports.GENESIS_HASH = exports.computeRowHash = exports.featuresFor = exports.signLicenseV2 = exports.verifyLicenseKey = exports.applyPreset = exports.POLICY_PRESETS = exports.createRedactor = exports.readPersistedListenPort = exports.signWebhookBody = exports.validatePolicies = exports.evaluateRule = void 0;
 exports.createAgentGateway = createAgentGateway;
+exports.buildGateway = buildGateway;
 /**
  * agent-gateway-sdk: gateway core
  *
@@ -45,8 +46,10 @@ exports.createAgentGateway = createAgentGateway;
  *   simulator.ts    v2.0 policy time-machine (replay history through a ruleset)
  *   responseGuard.ts v2.0 outbound exfiltration breaker (bulk dumps, secrets in responses)
  *   payloadPatch.ts v2.0 Edit & Approve merge of approver edits into the original request
+ *   ../cluster/*    multi-core mode of the CLI (`--workers`): a primary that owns SQLite, and workers
  */
 const crypto_1 = __importDefault(require("crypto"));
+const express_1 = require("express");
 const path_1 = __importDefault(require("path"));
 const constants_1 = require("./constants");
 const settingsStore_1 = require("./settingsStore");
@@ -108,23 +111,29 @@ Object.defineProperty(exports, "canonicalJson", { enumerable: true, get: functio
 var wireRedactor_1 = require("./wireRedactor");
 Object.defineProperty(exports, "createWireScanner", { enumerable: true, get: function () { return wireRedactor_1.createWireScanner; } });
 function createAgentGateway(options = {}) {
+    return buildGateway(options).gateway;
+}
+function buildGateway(options, parts = {}) {
+    const { worker } = parts;
     const port = options.port ?? 3000;
     const rulesPath = options.rulesPath ?? path_1.default.resolve(process.cwd(), "rules.json");
     const configPath = options.configPath ?? path_1.default.resolve(process.cwd(), "config.json");
     const dbPath = options.dbPath ?? path_1.default.resolve(process.cwd(), "logs.db");
-    const db = (0, db_1.createDatabase)(dbPath);
-    const config = (0, config_1.createConfigStore)(configPath, options);
+    const ownDb = worker ? worker.db : (0, db_1.createDatabase)(dbPath);
+    const db = parts.wrapDb ? parts.wrapDb(ownDb) : ownDb;
+    const config = (0, config_1.createConfigStore)(configPath, options, worker?.config);
     const policyMode = (0, policyMode_1.createPolicyModeResolver)(config, options.mode, process.env.MONT_MODE);
-    const rules = (0, rules_1.createRulesStore)(rulesPath);
+    const rules = (0, rules_1.createRulesStore)(rulesPath, worker?.config.recheckMs);
     const limiters = (0, rateLimit_1.createLimiters)();
     const userCount = (0, userCount_1.createUserCountCache)(db);
-    const license = (0, license_1.createLicenseService)(db, {
-        licenseFile: path_1.default.join(path_1.default.dirname(dbPath), "mont-state.json"),
-        anchorFile: options.licenseAnchorFile,
-        licenseKey: options.licenseKey,
-    });
+    const license = worker?.license ??
+        (0, license_1.createLicenseService)(db, {
+            licenseFile: path_1.default.join(path_1.default.dirname(dbPath), "mont-state.json"),
+            anchorFile: options.licenseAnchorFile,
+            licenseKey: options.licenseKey,
+        });
     const workspaces = (0, workspaces_1.createWorkspaceStore)(db, rules, typeof options.workspaceRefreshMs === "number" && options.workspaceRefreshMs >= 50 ? options.workspaceRefreshMs : 2000);
-    const ledger = (0, auditLedger_1.createAuditLedger)(db);
+    const ledger = worker?.ledger ?? (0, auditLedger_1.createAuditLedger)(db);
     const auth = (0, auth_1.createAuthService)(db, config, userCount, limiters, license);
     const agentKeys = (0, agentKeys_1.createAgentKeyStore)(db);
     const settings = (0, settingsStore_1.createSettingsStore)(db);
@@ -154,7 +163,7 @@ function createAgentGateway(options = {}) {
         slackApiBase: (options.slackApiBase ?? "https://slack.com/api").replace(/\/+$/, ""),
         telegramPollTimeoutSec: typeof options.telegramPollTimeoutSec === "number" && options.telegramPollTimeoutSec >= 0 ? Math.min(50, options.telegramPollTimeoutSec) : 25,
     };
-    const notifier = (0, notify_1.createNotifier)(settings, redactor, endpoints, () => license.current().features);
+    const notifier = worker?.notifier ?? (0, notify_1.createNotifier)(settings, redactor, endpoints, () => license.current().features);
     const instanceId = (0, instance_1.newInstanceId)();
     const emergency = (0, operatingMode_1.createEmergencyStore)(db, typeof options.emergencyRefreshMs === "number" && options.emergencyRefreshMs >= 50 ? options.emergencyRefreshMs : 2000);
     const alertIntervalMs = typeof options.alertCheckIntervalMs === "number" && options.alertCheckIntervalMs >= 50 ? options.alertCheckIntervalMs : 60000;
@@ -169,10 +178,16 @@ function createAgentGateway(options = {}) {
         ? { port: adminPort, host: options.adminHost ?? (process.env.ADMIN_HOST || "127.0.0.1") }
         : null;
     async function initialise() {
+        if (worker) {
+            // The primary has migrated the database, checked the license and printed the notices.
+            await Promise.all([settings.load(), blocklist.load(), emergency.load(), workspaces.load()]);
+            return;
+        }
         await db.init();
         // Restore trial start + license key from mont-state.json / ~/.montweel/anchor.json if logs.db was deleted.
         await license.restoreState();
         await license.refresh();
+        parts.checkLicense?.(license.current());
         // If either of these cannot be read, `ready` rejects and every /api/* request fails closed (503).
         await settings.load();
         await blocklist.load();
@@ -223,7 +238,7 @@ function createAgentGateway(options = {}) {
     ready.catch(() => undefined);
     const ctx = {
         port,
-        replaySecret: crypto_1.default.randomBytes(32).toString("hex"),
+        replaySecret: worker?.replaySecret ?? crypto_1.default.randomBytes(32).toString("hex"),
         ready,
         dbTimeoutMs,
         db,
@@ -231,6 +246,7 @@ function createAgentGateway(options = {}) {
         policyMode,
         rules,
         limiters,
+        shared: worker?.shared ?? limiters,
         auth,
         agentKeys,
         license,
@@ -247,11 +263,13 @@ function createAgentGateway(options = {}) {
         workspaces,
         ledger,
     };
-    ctx.approvals = (0, approvals_1.createApprovalService)(ctx);
+    ctx.approvals = worker?.approvals ?? (0, approvals_1.createApprovalService)(ctx);
     ctx.bridges = (0, notify_2.createApprovalBridges)(ctx, endpoints);
     ctx.guards = (0, guards_1.createGuards)(ctx);
-    ctx.alerts = (0, alerts_1.createAlerts)(ctx, alertIntervalMs);
-    ctx.toolPins = (0, toolPins_1.createToolPins)(ctx);
+    ctx.alerts = worker?.alerts ?? (0, alerts_1.createAlerts)(ctx, alertIntervalMs);
+    ctx.toolPins = (0, toolPins_1.createToolPins)(ctx, worker?.readPin);
+    if (worker)
+        return { gateway: workerGateway(ctx, worker), ctx };
     settings.onChange(() => ctx.bridges.kick());
     emergency.onChange((state, previous) => {
         console.log(`[agent-gateway] Emergency mode: ${previous.mode} -> ${state.mode}${state.changedBy ? ` (by ${state.changedBy})` : ""}`);
@@ -307,7 +325,7 @@ function createAgentGateway(options = {}) {
             .catch(quiet);
     }, constants_1.RATE_WINDOW_MS);
     cleanupTimer.unref();
-    return {
+    const gateway = {
         agentGateway: (0, interceptor_1.createInterceptor)(ctx),
         adminRouter: (0, adminRouter_1.createAdminRouter)(ctx),
         discoveryRouter: (0, discovery_1.createDiscoveryRouter)(ctx),
@@ -325,20 +343,42 @@ function createAgentGateway(options = {}) {
             workspaces.stop();
             license.stop();
             await ctx.bridges.stop();
-            // Held MCP calls die with this process: make sure they can never be approved later.
-            for (const id of [...ctx.mcpWaiters.keys()]) {
-                await db
-                    .run("UPDATE pending_actions SET status = 'EXPIRED', encrypted_payload = NULL, response_preview = ? WHERE id = ? AND status = 'PENDING'", [
-                    "Expired: the gateway shut down while this MCP tool call was waiting; it was never executed.",
-                    id,
-                ])
-                    .catch(() => undefined);
-            }
-            ctx.mcpWaiters.clear();
+            await expireHeldCalls(ctx);
             // Seal what this process wrote, then stop the sealer before the database closes.
             await ready.then(() => ledger.sealPending()).catch(() => undefined);
             ledger.stop();
             await db.close();
         },
+    };
+    return { gateway, ctx };
+}
+/** Held MCP calls die with this process: make sure they can never be approved later. */
+async function expireHeldCalls(ctx) {
+    for (const id of [...ctx.mcpWaiters.keys()]) {
+        await ctx.db
+            .run("UPDATE pending_actions SET status = 'EXPIRED', encrypted_payload = NULL, response_preview = ? WHERE id = ? AND status = 'PENDING'", [
+            "Expired: the gateway shut down while this MCP tool call was waiting; it was never executed.",
+            id,
+        ])
+            .catch(() => undefined);
+    }
+    ctx.mcpWaiters.clear();
+}
+/** The request path only. No timers and no background services: the primary runs those, once. */
+function workerGateway(ctx, worker) {
+    // Budgets and duplicates are checked and recorded in the primary, under its per-rule lock.
+    ctx.guards.evaluate = async (ruleKey, rule, decision, body, callerId, dryRun = false) => {
+        const input = (0, guards_1.guardInput)(ruleKey, rule, decision, body, callerId, dryRun);
+        return input ? worker.guards.open(input) : (0, guards_1.unguarded)(decision);
+    };
+    return {
+        agentGateway: (0, interceptor_1.createInterceptor)(ctx),
+        adminRouter: (0, express_1.Router)(), // the primary serves the admin API
+        discoveryRouter: (0, discovery_1.createDiscoveryRouter)(ctx),
+        approvalCallbackRouter: (0, approvalCallback_1.createApprovalCallbackRouter)(ctx),
+        mcp: (0, toolGuard_1.createMcpGuard)(ctx),
+        adminListener: null,
+        ready: ctx.ready,
+        close: () => expireHeldCalls(ctx),
     };
 }

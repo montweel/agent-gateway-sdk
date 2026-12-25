@@ -140,11 +140,39 @@ Several processes can share one `logs.db`. They write to the same file, so this 
 | 2 processes | 1,224 req/s | 297 ms | 0 | intact |
 | 4 processes | 1,030 req/s | 1,133 ms | 0 | intact |
 
+To use more CPU cores for more throughput, run one gateway with several workers instead (Pro and Agency). See [cluster mode](#multi-core-cluster-mode-pro-and-agency).
+
 **What was measured:** these are end-to-end numbers (full proxy, wire DLP where listed, durable SQLite WAL persistence and SHA-256 hash chaining, with one Node.js JavaScript thread per gateway process) on a consumer laptop that also ran the load generator and the upstream, not an in-memory microbenchmark.
 
 **In practice:** LLM reasoning and upstream API calls take 500–5,000 ms, so about 2 ms of median gateway overhead is 0.4% or less, and one local instance comfortably serves hundreds of concurrent agents.
 
 **Reproduce it:** run `npm run benchmark` in a clone of this repo for the load test and the chaos suite (`npm run benchmark -- --full` for the longer run used here). Results vary with hardware and background load. These are from an Intel Core i5-1235U with 16 GB RAM, Windows 11 and Node 26, plugged in.
+
+### Multi-core cluster mode (Pro and Agency)
+
+```bash
+npx agent-gateway-sdk start --target http://localhost:4000 --workers auto   # or a number, up to 64
+npx agent-gateway-sdk mcp-http --upstream https://mcp.example.com/mcp --workers 4
+```
+
+`--workers <n>` runs `n` worker processes on the same port. They do the CPU work: HTTP and MCP parsing, rules, tool scanning and DLP. One more process, the primary, is the only one that opens `logs.db`. It also runs everything that must exist once: rate limits, budgets, approvals, Telegram / Slack / webhooks, license checks and the admin console.
+
+| 128 connections | 1 worker | 2 workers | 4 workers |
+|---|---|---|---|
+| A: HTTP enforce + hash-chained audit | **1,612 req/s**, p95 134.9 ms, p99 150.3 ms | **2,140 req/s** (1.33x), p95 105.1 ms, p99 131.3 ms | **2,229 req/s** (1.38x), p95 115.9 ms, p99 133.6 ms |
+| B: HTTP + wire DLP both ways | **1,030 req/s**, p95 213.8 ms, p99 238.5 ms | **1,567 req/s** (1.52x), p95 134.0 ms, p99 154.7 ms | **1,702 req/s** (1.65x), p95 133.5 ms, p99 160.0 ms |
+| MCP tools/call + tool pins + DLP | **1,881 req/s**, p95 95.0 ms, p99 134.8 ms | **2,772 req/s** (1.47x), p95 90.9 ms, p99 110.8 ms | **2,846 req/s** (1.51x), p95 87.2 ms, p99 113.3 ms |
+
+Medians of 3 rounds on the laptop described above, with the load generator and upstream on the same machine. Every request had one audit row, no secret leaked, and every hash chain verified. Run `npm run benchmark:cluster` to measure your own hardware. On this laptop two workers bring most of the gain. After that, requests mostly wait for the one audit writer, so more workers pay off only when each request needs much CPU work (large bodies, DLP). With few connections the gain is small: at 32 connections, 2 or 4 workers brought between -3% and +27%.
+
+- **How many:** `auto` is one less than the number of logical CPU cores, at most 8. You can also set `MONT_WORKERS` or `"workers"` in `config.json`. The flag wins over the variable, which wins over the file.
+- **License:** more than one worker needs an active Pro or Agency license; the 7-day trial counts as Pro. Without one the gateway prints the reason and exits with code 1. It never falls back to one worker silently. `--workers 1`, the default, is free on every plan, never throttled, and runs without any cluster code. If a license ends while the cluster runs, it keeps running until the next restart.
+- **Same answers everywhere:** limits and budgets are counted in one place. When an admin locks the gateway down, changes rules, approves a tool or revokes a key, the change is confirmed after all workers have it. A worker that does not answer within one second gets it as soon as it is free. Files edited by hand, and changes made by another process on the same `logs.db`, are picked up within a fraction of a second.
+- **Fail-closed:** a worker forwards a request only after the primary has confirmed its audit row. If the primary is gone or takes longer than 4 seconds, the agent gets `503`.
+- **Crashes:** a worker that dies is replaced at once, and with growing pauses if it keeps dying. Requests it was working on lose their connection; tool calls it was holding for approval expire. If the primary dies, all workers stop.
+- **Health:** the dashboard header shows the workers. `GET /api/agent-admin/cluster` lists each one with its pid, state, restarts and audit rows, and `GET /metrics` has gauges.
+- **Connections** are handed to the workers in turn on every platform. `NODE_CLUSTER_SCHED_POLICY=none` leaves it to the operating system, which can leave a worker idle.
+- **Where:** `start` and `mcp-http`. `mcp-stdio` serves one client over one pipe and refuses more than one worker. Do not combine it with another process manager's cluster mode, such as pm2's.
 
 ---
 ## Feature & tier overview
@@ -175,6 +203,7 @@ Licenses are offline Ed25519 keys and nothing phones home. Every new install get
 | **Multi-Workspace** (one install, many client stores) | 1 workspace | 3 workspaces | 25 workspaces (or as licensed) |
 | **All-Clients Overview** dashboard | — | — | ✅ |
 | **Multi-workspace / per-client Telegram chat / Slack channel** approval routing | — | — (all workspaces use the main chat) | ✅ |
+| **[Multi-core cluster mode](#multi-core-cluster-mode-pro-and-agency)** (`--workers`) | 1 process, never throttled | ✅ | ✅ |
 | Agent API keys | 2 | 500 | 500 |
 | Team accounts (Admin / Read-only auditor), SSO header trust, Prometheus metrics, 7-day analytics | — | ✅ | ✅ |
 | Price | $0 | $30/mo or $250/yr | [montweel.com](https://montweel.com) |
@@ -551,6 +580,7 @@ The image is a multi-stage build on Node 22 (Debian bookworm-slim, glibc, for th
 | `SETUP_TOKEN` | First-boot setup key (create the owner from another machine) | random, printed at startup |
 | `ADMIN_TOKEN` / `VIEWER_TOKEN` | Static tokens for CI/CD and read-only automation | unset |
 | `MONT_LICENSE_KEY` | `MONT-V2.…` Pro / Agency key (or a v1 `MONT-…` Pro key) | unset |
+| `MONT_WORKERS` | (`start`, `mcp-http`) worker processes, a number or `auto`, same as `--workers`. More than 1 needs Pro or Agency | `1` |
 | `MONT_AGENT_KEY` | (`mcp-stdio`) the local client's `agk_…` agent key or `mws_…` workspace key | unset |
 
 **Audit settings** (`config.json`, or **Settings → Audit & PII Redaction**):
@@ -587,14 +617,14 @@ The image is a multi-stage build on Node 22 (Debian bookworm-slim, glibc, for th
 | Protection & alerts | `protection/summary`, `emergency`, `guards/usage`, `alerts/digest` |
 | Settings & setup | `config`, `setup`, `setup/presets`, `setup/presets/:id/apply`, `setup/test-notification`, `secrets/:field` |
 | Workspaces | `workspaces`, `workspaces/overview`, `workspaces/:slug`, `workspaces/:slug/rotate-key` |
-| License & metrics | `license`, `metrics` |
+| License & health | `license`, `metrics`, `cluster` |
 
 **CLI** (`npx agent-gateway-sdk <command>`, also installed as `mont-gateway`):
 
 | Command | Key options |
 |---|---|
-| `start` | `--target <url>`, `--port`, `--host`, `--admin-port`, `--admin-host`, `--data-dir` |
-| `mcp-http` | `--upstream <url>` (required), `--port` (8090), `--host`, `--path` (`/mcp`), `--wait-seconds` (300), `--workspace <slug>`, `--server-id <name>`, `--admin-port`, `--admin-host`, `--data-dir` |
+| `start` | `--target <url>`, `--port`, `--host`, `--admin-port`, `--admin-host`, `--data-dir`, `--workers <n\|auto>` |
+| `mcp-http` | `--upstream <url>` (required), `--port` (8090), `--host`, `--path` (`/mcp`), `--wait-seconds` (300), `--workspace <slug>`, `--server-id <name>`, `--admin-port`, `--admin-host`, `--data-dir`, `--workers <n\|auto>` |
 | `mcp-stdio` | `--wait-seconds`, `--admin-port` (skipped if busy), `--no-admin`, `--data-dir` (share it between sessions to share rules and approvals), `--workspace <slug>`, `--server-id <name>`, then `-- <server command>`. Stopping it (Ctrl+C, `SIGTERM`) also ends the server. If it is killed outright (`SIGKILL`, Task Manager), the operating system gives it no chance to: a server that ignores its closed stdin then keeps running and must be ended by hand |
 | `tools` | `list`, `diff <server-id> <tool>` or `approve <server-id> <tool> --hash <hash>`, with `--data-dir` |
 | `--version`, `help` | |
@@ -613,9 +643,9 @@ npm run keygen -- verify MONT-V2.eyJ2Ijoy...
 ```bash
 npm install && npm --prefix dashboard install
 npm run typecheck      # gateway + tools
-npm test               # 14 files, 267 tests: fail-closed chaos, v1.2, v1.3 shop kit, v2.0 enterprise, owner UX,
+npm test               # 15 files, 290 tests: fail-closed chaos, v1.2, v1.3 shop kit, v2.0 enterprise, owner UX,
                        # audit trail, compliance, secret masking, license gating, Community phone approvals,
-                       # monitor mode, tool pinning, wire redaction, shared database
+                       # monitor mode, tool pinning, wire redaction, shared database, cluster mode
 npm run check:server-json   # server.json (MCP Registry) matches package.json
 npm run build:all      # dist/ + dashboard/dist/
 npm run dev            # gateway with reload; dashboard: npm --prefix dashboard run dev

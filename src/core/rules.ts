@@ -19,6 +19,8 @@ export interface RulesStore {
   /** Like lookup, but also returns the rules.json key that matched (used to scope per-rule rate limits). */
   lookupEntry(method: string, endpoint: string): { key: string; rule: Rule } | undefined;
   save(rules: Rules): void;
+  /** Look at the file again on the next lookup (it only matters with `recheckMs`). */
+  invalidate(): void;
 }
 
 interface Pattern {
@@ -94,7 +96,8 @@ export function parseRulesObject(raw: unknown): Rules {
   return rules;
 }
 
-export function createRulesStore(rulesPath: string): RulesStore {
+/** `recheckMs`: see createFileCache. */
+export function createRulesStore(rulesPath: string, recheckMs = 0): RulesStore {
   const cache = createFileCache<Rules>(rulesPath, (text) => {
     if (text === null) return {};
     try {
@@ -103,7 +106,7 @@ export function createRulesStore(rulesPath: string): RulesStore {
       console.error("Could not read rules.json, treating all paths as blocked:", err);
       return {};
     }
-  });
+  }, recheckMs);
 
   // Patterns are compiled once per rules.json version (the cache hands back the same object until it changes).
   let compiledFor: Rules | null = null;
@@ -131,6 +134,7 @@ export function createRulesStore(rulesPath: string): RulesStore {
       writeJsonAtomic(rulesPath, rules);
       cache.invalidate();
     },
+    invalidate: () => cache.invalidate(),
   };
 }
 

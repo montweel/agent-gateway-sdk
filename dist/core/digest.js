@@ -9,10 +9,12 @@ const protection_1 = require("./protection");
  * Zero-LLM "money saved" digest: one SQLite aggregation over the last 24 hours of agent_logs,
  * turned into a plain-English sentence by a fixed template. Nothing leaves the machine.
  *
- *   total requests   every request an agent sent (ALLOWED, BLOCKED, QUEUED, RATE_LIMITED rows;
+ *   total requests   every request an agent sent (ALLOWED, BLOCKED, QUEUED, RATE_LIMITED, WOULD_* rows;
  *                    a human's later APPROVED / REJECTED decision is not a second request)
  *   risky calls      BLOCKED by a rule / policy / budget / kill-switch, RATE_LIMITED, or
  *                    REJECTED by a human
+ *   monitored        forwarded in monitor mode although a rule would have stopped them (WOULD_*):
+ *                    requests, but never risky calls "blocked" or money "prevented"
  *   money prevented  the amount / price of those risky calls: the amount recorded with the row,
  *                    else body.amount / body.price from its redacted request snapshot
  */
@@ -45,7 +47,8 @@ async function buildDigest(ctx, workspaceId = null, now = Date.now()) {
        FROM w
      )
      SELECT
-       SUM(CASE WHEN status IN ('ALLOWED', 'BLOCKED', 'QUEUED', 'RATE_LIMITED') AND NOT is_decision THEN 1 ELSE 0 END) AS total,
+       SUM(CASE WHEN status IN ('ALLOWED', 'BLOCKED', 'QUEUED', 'RATE_LIMITED', 'WOULD_BLOCK', 'WOULD_REQUIRE_APPROVAL') AND NOT is_decision THEN 1 ELSE 0 END) AS total,
+       SUM(CASE WHEN status IN ('WOULD_BLOCK', 'WOULD_REQUIRE_APPROVAL') THEN 1 ELSE 0 END) AS monitored,
        SUM(CASE WHEN status = 'BLOCKED' AND NOT is_decision THEN 1 ELSE 0 END) AS blocked,
        SUM(CASE WHEN status = 'RATE_LIMITED' THEN 1 ELSE 0 END) AS rate_limited,
        SUM(CASE WHEN status = 'REJECTED' THEN 1 ELSE 0 END) AS rejected,
@@ -70,6 +73,7 @@ async function buildDigest(ctx, workspaceId = null, now = Date.now()) {
         blocked,
         rateLimited,
         rejected,
+        monitored: row?.monitored ?? 0,
         riskyCalls: blocked + rateLimited + rejected,
         moneyPrevented,
         riskyCallsWithAmount: row?.with_amount ?? 0,
@@ -105,6 +109,9 @@ function digestSentence(d) {
                     ? " (none of them carried a dollar amount)."
                     : ".";
         parts.push(sentence);
+    }
+    if (d.monitored) {
+        parts.push(`Monitor mode (dry run) let ${plural(d.monitored, "action", "actions")} through that your rules would have stopped.`);
     }
     parts.push(d.pendingApprovals === 0
         ? "Nothing is waiting for your approval."

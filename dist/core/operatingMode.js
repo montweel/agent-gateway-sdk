@@ -7,6 +7,7 @@ exports.isWithinBusinessHours = isWithinBusinessHours;
 exports.stricterMode = stricterMode;
 exports.effectiveMode = effectiveMode;
 exports.scheduleFor = scheduleFor;
+exports.emergencyFloor = emergencyFloor;
 exports.applyOperatingMode = applyOperatingMode;
 /**
  * Shop-wide operating modes, applied on top of the per-endpoint rules:
@@ -154,20 +155,32 @@ function scheduleFor(ctx, workspace) {
     };
 }
 /**
+ * What the emergency switch alone demands for this request: BLOCK (lockdown), REQUIRE_APPROVAL
+ * (approval-only, writes), or null. Enforced even in monitor mode, unlike business hours, which are
+ * routine policy.
+ */
+function emergencyFloor(ctx, method, kind, workspace) {
+    const mode = effectiveMode(ctx, workspace);
+    if (mode === "lockdown")
+        return { mode: "BLOCK", matched: "lockdown" };
+    const isRead = kind === "http" && READ_METHODS.includes(method.toUpperCase());
+    return mode === "approval_only" && !isRead ? { mode: "REQUIRE_APPROVAL", matched: "approval-only mode" } : null;
+}
+/**
  * Applies lockdown / approval-only / business hours to a rule decision.
  * `kind` "mcp": tool calls cannot be told apart as reads, so approval-only holds all of them.
  */
 function applyOperatingMode(ctx, decision, method, kind, workspace) {
-    const mode = effectiveMode(ctx, workspace);
-    if (mode === "lockdown")
-        return { mode: "BLOCK", matched: "lockdown" };
+    const floor = emergencyFloor(ctx, method, kind, workspace);
+    if (floor?.mode === "BLOCK")
+        return floor;
     if (decision.mode !== "ALLOW")
         return decision;
+    if (floor)
+        return floor;
     const isRead = kind === "http" && READ_METHODS.includes(method.toUpperCase());
     if (isRead)
         return decision;
-    if (mode === "approval_only")
-        return { mode: "REQUIRE_APPROVAL", matched: "approval-only mode" };
     const { schedule, timezone } = scheduleFor(ctx, workspace);
     if (schedule.enabled && !isWithinBusinessHours(schedule, timezone)) {
         return { mode: "REQUIRE_APPROVAL", matched: "outside business hours" };

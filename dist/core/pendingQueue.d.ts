@@ -1,5 +1,5 @@
 import type { GatewayContext } from "./context";
-import type { LogStatus } from "./types";
+import type { LogStatus, PolicyMode } from "./types";
 import type { Workspace } from "./workspaces";
 /**
  * Audit logging and the approval queue, shared by the HTTP interceptor and the MCP tool guard.
@@ -32,8 +32,10 @@ export interface AuditEntry {
     amount?: number | null;
     /** Workspace (client) the request belongs to. Default workspace when omitted. */
     workspaceId?: number | null;
-    /** What a SHADOW_* rule would have done ("BLOCK" / "APPROVAL"). */
+    /** What a SHADOW_* rule, or any rule in monitor mode, would have done ("BLOCK" / "APPROVAL"). */
     shadow?: string | null;
+    /** "monitor" when the request was decided in monitor mode. Stored as NULL for "enforce". */
+    policyMode?: PolicyMode | null;
     /** Redacted request snapshot (see buildSnapshot) for the policy time-machine. */
     snapshot?: string | null;
     /**
@@ -81,6 +83,8 @@ export interface QueueRequest {
     matched: string;
     amount?: number | null;
     workspace: Workspace;
+    /** "monitor" when the matched rule (or default deny) was only being simulated. See approvals.ts checkRelease. */
+    policyMode?: PolicyMode | null;
     /** Redacted snapshot for the QUEUED audit row (policy time-machine). */
     snapshot?: string | null;
 }

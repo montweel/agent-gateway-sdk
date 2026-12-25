@@ -26,6 +26,13 @@ const constants_1 = require("./constants");
  * user was vouched for by the identity proxy (end_user_verified = 1), `true` is appended to that
  * element, so turning an agent-claimed user into a "verified" one breaks the chain.
  *
+ * Monitor mode (v2.3): a row decided in monitor mode has policy_mode = "monitor" and the canonical
+ * array gets one more element, ["policy_mode", "monitor"]. It is tagged and has two items, so it
+ * cannot be confused with the attribution element (three or four). Enforced rows have policy_mode
+ * NULL and hash exactly as in v2.2, so older ledgers still verify; setting or clearing the column
+ * on a sealed row breaks the chain. (A pre-2.3 process does not know the column: do not let one
+ * share the database once monitor mode is in use.)
+ *
  * Response capture: an ALLOWED row is written BEFORE the request is forwarded (fail-closed), so its
  * response arrives later. Such a row is written with response_pending = 1; the sealer stops at it
  * (rows are always sealed in id order) until the response lands or RESPONSE_CAPTURE_GRACE_MS
@@ -50,7 +57,7 @@ const CHECKPOINT_KEY = "audit_chain_checkpoint";
 const HEAD_KEY = "audit_chain_head";
 const SEAL_BATCH = 500;
 const VERIFY_PAGE = 2000;
-const LEDGER_COLUMNS = "id, timestamp, method, path, status, user_agent, agent_key, action_id, caller_ip, detail, amount, workspace_id, shadow, request_snapshot, original_payload, modified_payload, end_user, end_user_verified, approved_by, response_payload, response_pending, prev_hash, row_hash";
+const LEDGER_COLUMNS = "id, timestamp, method, path, status, user_agent, agent_key, action_id, caller_ip, detail, amount, workspace_id, shadow, request_snapshot, original_payload, modified_payload, end_user, end_user_verified, approved_by, response_payload, policy_mode, response_pending, prev_hash, row_hash";
 function computeRowHash(prevHash, r) {
     const caller = `${r.agent_key ?? ""}|${r.caller_ip ?? ""}`;
     const route = `${r.method} ${r.path}`;
@@ -76,6 +83,8 @@ function computeRowHash(prevHash, r) {
             attribution.push(true);
         fields.push(attribution);
     }
+    if (r.policy_mode)
+        fields.push(["policy_mode", r.policy_mode]);
     const canonical = JSON.stringify(fields);
     return crypto_1.default.createHash("sha256").update(`${prevHash}\n${canonical}`, "utf8").digest("hex");
 }

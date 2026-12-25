@@ -17,6 +17,7 @@ import type { EmergencyStore } from "./operatingMode";
 import type { Alerts } from "./alerts";
 import type { WorkspaceStore } from "./workspaces";
 import type { AuditLedger } from "./auditLedger";
+import type { PolicyModeResolver } from "./policyMode";
 
 /** First-boot owner creation key. Lives in memory only; cleared once an owner exists. */
 export interface SetupState {
@@ -33,6 +34,8 @@ export interface GatewayContext {
   dbTimeoutMs: number;
   db: Db;
   config: ConfigStore;
+  /** Enforce or monitor (dry run), gateway-wide and per rule. */
+  policyMode: PolicyModeResolver;
   /** rules.json: the default workspace's rules. Other workspaces' rules live in SQLite (ctx.workspaces). */
   rules: RulesStore;
   limiters: Limiters;

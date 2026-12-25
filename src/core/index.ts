@@ -17,6 +17,7 @@
  *   auth.ts         sessions, SSO header trust, RBAC middleware
  *   proxy.ts        forwards allowed requests to targetUrl
  *   interceptor.ts  the /api/* guard (rate limit -> key -> kill-switch -> rules/policies -> block/queue/allow)
+ *   policyMode.ts   v2.3 enforce / monitor (dry run) mode, gateway-wide and per rule
  *   policy.ts       deterministic payload policy engine (body/query/headers tiers)
  *   approvals.ts    approval state machine, replay, revoke & block, rollback webhook
  *   approvalSigning.ts  HMAC-SHA256 one-click approval links
@@ -64,6 +65,7 @@ import { createAdminRouter } from "./adminRouter";
 import { createDiscoveryRouter } from "./discovery";
 import { createWorkspaceStore } from "./workspaces";
 import { createAuditLedger } from "./auditLedger";
+import { createPolicyModeResolver, monitorBanner, rulesWithMode } from "./policyMode";
 
 export type {
   AgentGateway,
@@ -72,6 +74,7 @@ export type {
   GatewayConfig,
   GatewaySettings,
   PolicyCondition,
+  PolicyMode,
   PolicyOperator,
   PolicyTier,
   Rule,
@@ -102,6 +105,7 @@ export function createAgentGateway(options: AgentGatewayOptions = {}): AgentGate
 
   const db = createDatabase(dbPath);
   const config = createConfigStore(configPath, options);
+  const policyMode = createPolicyModeResolver(config, options.mode, process.env.MONT_MODE);
   const rules = createRulesStore(rulesPath);
   const limiters = createLimiters();
   const userCount = createUserCountCache(db);
@@ -207,6 +211,11 @@ export function createAgentGateway(options: AgentGatewayOptions = {}): AgentGate
       ];
       console.log(lines.join("\n"));
     }
+    // warn, not log: this must stand out, and mcp-stdio keeps stdout for the protocol.
+    const keysWithMode = (mode: "enforce" | "monitor"): string[] =>
+      workspaces.list().flatMap((ws) => rulesWithMode(workspaces.rules(ws.id), mode).map((k) => (ws.isDefault ? k : `[${ws.slug}] ${k}`)));
+    const banner = monitorBanner(policyMode.global(), keysWithMode("monitor"), keysWithMode("enforce"));
+    if (banner) console.warn(banner);
     if (cfg.requireAgentApiKey) {
       console.log("[agent-gateway] Agent API keys are required for /api/* requests.");
     }
@@ -222,6 +231,7 @@ export function createAgentGateway(options: AgentGatewayOptions = {}): AgentGate
     dbTimeoutMs,
     db,
     config,
+    policyMode,
     rules,
     limiters,
     auth,

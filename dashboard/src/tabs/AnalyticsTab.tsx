@@ -134,6 +134,8 @@ const CHART_SERIES: {
   { status: 'RATE_LIMITED', label: 'Rate Limited', swatch: 'bg-violet-500', textColor: 'text-violet-300' },
   { status: 'APPROVED', label: 'Approved', swatch: 'bg-green-600', textColor: 'text-green-300' },
   { status: 'REJECTED', label: 'Rejected', swatch: 'bg-rose-500', textColor: 'text-rose-300' },
+  { status: 'WOULD_BLOCK', label: 'Would block (monitor)', swatch: 'bg-orange-500', textColor: 'text-orange-300' },
+  { status: 'WOULD_REQUIRE_APPROVAL', label: 'Would hold (monitor)', swatch: 'bg-yellow-400', textColor: 'text-yellow-200' },
 ]
 
 export function AnalyticsTab({
@@ -216,6 +218,8 @@ export function AnalyticsTab({
       REJECTED: 0,
       RESPONSE_BLOCKED: 0,
       RESPONSE_SCRUBBED: 0,
+      WOULD_BLOCK: 0,
+      WOULD_REQUIRE_APPROVAL: 0,
     }
     if (analytics?.statusTotals) {
       for (const item of analytics.statusTotals) {
@@ -228,7 +232,9 @@ export function AnalyticsTab({
       counts.QUEUED +
       counts.RATE_LIMITED +
       counts.APPROVED +
-      counts.REJECTED
+      counts.REJECTED +
+      counts.WOULD_BLOCK +
+      counts.WOULD_REQUIRE_APPROVAL
     return { ...counts, total }
   }, [analytics])
 
@@ -279,6 +285,8 @@ export function AnalyticsTab({
     { label: 'Rate Limited', value: summary.RATE_LIMITED, color: 'text-violet-600' },
     { label: 'Approved', value: summary.APPROVED, color: 'text-green-600' },
     { label: 'Rejected', value: summary.REJECTED, color: 'text-rose-600' },
+    ...(summary.WOULD_BLOCK > 0 ? [{ label: 'Would block (dry run)', value: summary.WOULD_BLOCK, color: 'text-orange-600' }] : []),
+    ...(summary.WOULD_REQUIRE_APPROVAL > 0 ? [{ label: 'Would hold (dry run)', value: summary.WOULD_REQUIRE_APPROVAL, color: 'text-yellow-600' }] : []),
   ]
 
   return (
@@ -405,6 +413,10 @@ export function AnalyticsTab({
                 const ratePct = pct('RATE_LIMITED', bucket.RATE_LIMITED)
                 const approvedPct = pct('APPROVED', bucket.APPROVED)
                 const rejectedPct = pct('REJECTED', bucket.REJECTED)
+                const wouldBlock = bucket.WOULD_BLOCK ?? 0
+                const wouldHold = bucket.WOULD_REQUIRE_APPROVAL ?? 0
+                const wouldBlockPct = pct('WOULD_BLOCK', wouldBlock)
+                const wouldHoldPct = pct('WOULD_REQUIRE_APPROVAL', wouldHold)
 
                 return (
                   <div key={bucket.hour} className="group relative flex h-full flex-1 flex-col items-center justify-end">
@@ -429,6 +441,10 @@ export function AnalyticsTab({
                         {!hiddenStatuses.has('REJECTED') && (bucket.REJECTED ?? 0) > 0 && (
                           <p className="text-rose-300">Rejected: {bucket.REJECTED}</p>
                         )}
+                        {!hiddenStatuses.has('WOULD_BLOCK') && wouldBlock > 0 && <p className="text-orange-300">Would block (dry run): {wouldBlock}</p>}
+                        {!hiddenStatuses.has('WOULD_REQUIRE_APPROVAL') && wouldHold > 0 && (
+                          <p className="text-yellow-200">Would hold (dry run): {wouldHold}</p>
+                        )}
                         <p className="border-t border-slate-700 pt-1 font-semibold text-white">
                           Visible Total: {visibleTotal}
                         </p>
@@ -440,6 +456,8 @@ export function AnalyticsTab({
                         className="flex w-full max-w-[36px] flex-col overflow-hidden rounded-t transition-all group-hover:brightness-110"
                         style={{ height: `${heightPct}%` }}
                       >
+                        {wouldBlockPct > 0 && <div style={{ height: `${wouldBlockPct}%` }} className="w-full bg-orange-500" />}
+                        {wouldHoldPct > 0 && <div style={{ height: `${wouldHoldPct}%` }} className="w-full bg-yellow-400" />}
                         {rejectedPct > 0 && <div style={{ height: `${rejectedPct}%` }} className="w-full bg-rose-500" />}
                         {approvedPct > 0 && <div style={{ height: `${approvedPct}%` }} className="w-full bg-green-600" />}
                         {ratePct > 0 && <div style={{ height: `${ratePct}%` }} className="w-full bg-violet-500" />}

@@ -24,6 +24,7 @@ exports.createAgentGateway = createAgentGateway;
  *   auth.ts         sessions, SSO header trust, RBAC middleware
  *   proxy.ts        forwards allowed requests to targetUrl
  *   interceptor.ts  the /api/* guard (rate limit -> key -> kill-switch -> rules/policies -> block/queue/allow)
+ *   policyMode.ts   v2.3 enforce / monitor (dry run) mode, gateway-wide and per rule
  *   policy.ts       deterministic payload policy engine (body/query/headers tiers)
  *   approvals.ts    approval state machine, replay, revoke & block, rollback webhook
  *   approvalSigning.ts  HMAC-SHA256 one-click approval links
@@ -69,6 +70,7 @@ const adminRouter_1 = require("./adminRouter");
 const discovery_1 = require("./discovery");
 const workspaces_1 = require("./workspaces");
 const auditLedger_1 = require("./auditLedger");
+const policyMode_1 = require("./policyMode");
 var policy_1 = require("./policy");
 Object.defineProperty(exports, "evaluateRule", { enumerable: true, get: function () { return policy_1.evaluateRule; } });
 Object.defineProperty(exports, "validatePolicies", { enumerable: true, get: function () { return policy_1.validatePolicies; } });
@@ -98,6 +100,7 @@ function createAgentGateway(options = {}) {
     const dbPath = options.dbPath ?? path_1.default.resolve(process.cwd(), "logs.db");
     const db = (0, db_1.createDatabase)(dbPath);
     const config = (0, config_1.createConfigStore)(configPath, options);
+    const policyMode = (0, policyMode_1.createPolicyModeResolver)(config, options.mode, process.env.MONT_MODE);
     const rules = (0, rules_1.createRulesStore)(rulesPath);
     const limiters = (0, rateLimit_1.createLimiters)();
     const userCount = (0, userCount_1.createUserCountCache)(db);
@@ -187,6 +190,11 @@ function createAgentGateway(options = {}) {
             ];
             console.log(lines.join("\n"));
         }
+        // warn, not log: this must stand out, and mcp-stdio keeps stdout for the protocol.
+        const keysWithMode = (mode) => workspaces.list().flatMap((ws) => (0, policyMode_1.rulesWithMode)(workspaces.rules(ws.id), mode).map((k) => (ws.isDefault ? k : `[${ws.slug}] ${k}`)));
+        const banner = (0, policyMode_1.monitorBanner)(policyMode.global(), keysWithMode("monitor"), keysWithMode("enforce"));
+        if (banner)
+            console.warn(banner);
         if (cfg.requireAgentApiKey) {
             console.log("[agent-gateway] Agent API keys are required for /api/* requests.");
         }
@@ -200,6 +208,7 @@ function createAgentGateway(options = {}) {
         dbTimeoutMs,
         db,
         config,
+        policyMode,
         rules,
         limiters,
         auth,

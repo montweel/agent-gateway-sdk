@@ -367,11 +367,21 @@ function createApprovalService(ctx) {
         // against the payload that will actually run (the edited one, if edited), so tightening a
         // threshold also stops already-queued requests, and an edit can never exceed a hard BLOCK tier.
         const rulePath = (0, utils_1.normalizePath)(row.path.split("?")[0]);
-        const entry = ctx.workspaces.lookupEntry(wsIdOf(row), row.method, rulePath);
-        if (!entry) {
+        // Looked up by the real path (rulePath, used in messages, is the redacted copy): a path that
+        // redaction changed must still find its rule, above all an enforced BLOCK.
+        const entry = ctx.workspaces.lookupEntry(wsIdOf(row), row.method, (0, utils_1.normalizePath)(req.path.split("?")[0]));
+        // Monitor mode only: a write held by approval-only mode stays releasable by a human even if its
+        // dry-run rule says BLOCK or no rule matches. All three must hold, so an ENFORCED rule is never
+        // waived: it was held while monitored (a request held under enforce is not freed by restarting
+        // with --monitor, or by a monitoring process that shares the database), its rule is monitored
+        // right now, and the real path is known.
+        const monitored = row.policy_mode === "monitor" && !req.usedRedactedCopy && ctx.policyMode.forRule(entry?.rule) === "monitor";
+        if (!entry && !monitored) {
             return refuse(err(409, "Conflict", `${row.method} ${rulePath} no longer has a rule (default deny), so this action cannot run. Reject it instead.`));
         }
         const parsedBody = req.body !== null ? parseOrUndefined(req.body) : undefined;
+        if (!entry || monitored)
+            return { req, parsedBody };
         const verdict = (0, policy_1.evaluateRule)(entry.rule, {
             body: parsedBody,
             query: row.kind === "mcp" ? {} : queryFromPath(req.path),

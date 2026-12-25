@@ -7,7 +7,8 @@ import { bucketIp } from "./rateLimit";
 import { buildSnapshot, createAudit, discardPending, queuePending } from "./pendingQueue";
 import type { Caller } from "./pendingQueue";
 import { withTimeout } from "./utils";
-import { applyOperatingMode } from "./operatingMode";
+import { applyOperatingMode, emergencyFloor } from "./operatingMode";
+import { applyMonitor } from "./policyMode";
 import { callerIdOf, extractAmount } from "./guards";
 import { resolveWorkspace, scopedRuleKey } from "./workspaces";
 import { decryptPayload } from "./crypto";
@@ -148,21 +149,26 @@ export function createMcpGuard(ctx: GatewayContext): McpGuard {
       const rate = custom
         ? ctx.limiters.checkRateLimit(req.caller.ip, custom, scopedRuleKey(wsId, entry!.key))
         : ctx.limiters.checkRateLimit(req.caller.ip, config.rateLimitPerMinute);
-      if (rate.limited) {
+      const monitored = ctx.policyMode.forRule(entry?.rule) === "monitor";
+      const floor = (): PolicyDecision | null => (monitored ? emergencyFloor(ctx, MCP_RULE_METHOD, "mcp", workspace) : null);
+      const limited = (who: Caller): GuardResult => {
         if (rate.firstLimited) {
           void audit.logRefusal({
             method: MCP_RULE_METHOD,
             path,
             status: "RATE_LIMITED",
-            caller,
-            userAgent: caller.userAgent,
+            caller: who,
+            userAgent: who.userAgent,
             detail: "mcp tools/call",
             workspaceId: wsId,
-            snapshot: buildSnapshot(ctx, { kind: "mcp", body: args, query: {}, headers: {}, callerId: callerIdOf(caller) }),
+            snapshot: buildSnapshot(ctx, { kind: "mcp", body: args, query: {}, headers: {}, callerId: callerIdOf(who) }),
           });
         }
         return { decision: "RATE_LIMITED", retryAfterSec: rate.retryAfterSec, reason: `Rate limit of ${custom ?? config.rateLimitPerMinute} calls per minute exceeded.` };
-      }
+      };
+      // Monitor mode goes on (unless the emergency switch is on) and logs WOULD_BLOCK below; an
+      // enforced check that refuses the caller anyway still answers "rate limited".
+      if (rate.limited && (!monitored || floor())) return limited(caller);
 
       // Agent key (a workspace's own mws_ key also authenticates the caller for that workspace).
       if (rawKey || (config.requireAgentApiKey && !resolved.authenticatedByKey)) {
@@ -172,6 +178,7 @@ export function createMcpGuard(ctx: GatewayContext): McpGuard {
           caller.agentKeyId = info.id;
           caller.agentKeyPrefix = rawKey.slice(0, AGENT_KEY_PREFIX.length + 4);
         } else if (config.requireAgentApiKey && !resolved.authenticatedByKey) {
+          if (rate.limited) return limited(caller);
           await audit.logRefusal({ method: MCP_RULE_METHOD, path, status: "BLOCKED", caller, userAgent: caller.userAgent, detail: "missing or invalid agent key", workspaceId: wsId });
           return { decision: "BLOCK", reason: "A valid agent API key is required." };
         }
@@ -181,6 +188,7 @@ export function createMcpGuard(ctx: GatewayContext): McpGuard {
       // Kill-switch.
       const blocked = ctx.blocklist.match({ ip: req.caller.ip, agentKeyId: caller.agentKeyId });
       if (blocked) {
+        if (rate.limited) return limited(caller);
         await audit.logRefusal({ method: MCP_RULE_METHOD, path, status: "BLOCKED", caller, userAgent: caller.userAgent, detail: `caller blocked (${blocked.kind})`, workspaceId: wsId });
         return { decision: "BLOCK", reason: "This caller has been blocked by a gateway administrator." };
       }
@@ -189,16 +197,20 @@ export function createMcpGuard(ctx: GatewayContext): McpGuard {
       const rule: Rule = entry?.rule ?? { mode: "BLOCK", description: "" };
       const rawVerdict: PolicyDecision = entry ? evaluateRule(rule, { body: args, query: {}, headers: {} }) : { mode: "BLOCK", matched: "default-deny" };
       const { decision: ruleVerdict, shadow } = splitShadow(rawVerdict);
-      const moded = applyOperatingMode(ctx, ruleVerdict, MCP_RULE_METHOD, "mcp", workspace);
+      const moded: PolicyDecision = rate.limited
+        ? { mode: "BLOCK", matched: `rate-limit: over ${custom ?? config.rateLimitPerMinute} calls per minute` } // monitor mode only
+        : applyOperatingMode(ctx, ruleVerdict, MCP_RULE_METHOD, "mcp", workspace);
       const callerId = callerIdOf(caller);
-      const guard = await ctx.guards.evaluate(entry ? scopedRuleKey(wsId, entry.key) : null, entry?.rule ?? null, moded, args, callerId);
+      const guard = await ctx.guards.evaluate(entry ? scopedRuleKey(wsId, entry.key) : null, entry?.rule ?? null, moded, args, callerId, monitored);
       const amount = extractAmount(args);
       const snapshot = (): string => buildSnapshot(ctx, { kind: "mcp", body: args, query: {}, headers: {}, callerId });
       try {
-        const verdict = guard.decision;
-        const why = guard.reason ? `${verdict.matched}: ${guard.reason}` : verdict.matched;
+        const outcome = applyMonitor(monitored, guard.decision, floor()); // read last: a lockdown set while we waited counts
+        const { decision: verdict, would } = outcome;
+        const whyReason = outcome.note ?? guard.reason;
+        const why = whyReason ? `${verdict.matched}: ${whyReason}` : verdict.matched;
 
-        if (verdict.mode === "BLOCK") {
+        if (!would && verdict.mode === "BLOCK") {
           await audit.logRefusal({ method: MCP_RULE_METHOD, path, status: "BLOCKED", caller, userAgent: caller.userAgent, detail: `mcp ${why}`, amount, workspaceId: wsId, snapshot: snapshot() });
           let reason: string;
           if (verdict.matched === "default-deny") reason = `Tool "${req.toolName}" is not allowed by gateway rules.`;
@@ -209,7 +221,7 @@ export function createMcpGuard(ctx: GatewayContext): McpGuard {
           return { decision: "BLOCK", reason };
         }
 
-        if (verdict.mode === "REQUIRE_APPROVAL") {
+        if (!would && verdict.mode === "REQUIRE_APPROVAL") {
           const queued = await queuePending(ctx, audit, {
             kind: "mcp",
             method: MCP_RULE_METHOD,
@@ -223,6 +235,7 @@ export function createMcpGuard(ctx: GatewayContext): McpGuard {
             matched: why,
             amount,
             workspace,
+            policyMode: monitored ? "monitor" : null,
             snapshot: snapshot(),
           });
           if (!queued.ok) return { decision: "BLOCK", reason: queued.message };
@@ -239,20 +252,24 @@ export function createMcpGuard(ctx: GatewayContext): McpGuard {
         await audit.logStrict({
           method: MCP_RULE_METHOD,
           path,
-          status: "ALLOWED",
+          status: would?.status ?? "ALLOWED",
           caller,
           userAgent: caller.userAgent,
-          detail: shadow
+          detail: would
+            ? `mcp ${why}${entry ? ` [rule ${entry.key}]` : ""}`
+            : shadow
             ? `mcp shadow: would have ${shadow === "BLOCK" ? "blocked" : "held for approval"} (${ruleVerdict.matched})`
             : verdict.matched === "rule"
               ? "mcp"
               : `mcp ${verdict.matched}`,
           amount,
           workspaceId: wsId,
-          shadow,
+          shadow: would?.shadow ?? shadow,
+          policyMode: monitored ? "monitor" : null,
           snapshot: snapshot(),
         });
-        return { decision: "ALLOW", ruleKey: entry!.key, workspaceId: wsId };
+        // In monitor mode an unlisted tool gets here with no matching rule.
+        return { decision: "ALLOW", ruleKey: entry?.key ?? `${MCP_RULE_METHOD} ${path}`, workspaceId: wsId };
       } finally {
         guard.release();
       }

@@ -96,6 +96,9 @@ const HISTORICAL: Record<string, SimOutcome | undefined> = {
   BLOCKED: "BLOCK",
   QUEUED: "REQUIRE_APPROVAL",
   RATE_LIMITED: "RATE_LIMITED",
+  // Monitor mode: these requests ran.
+  WOULD_BLOCK: "ALLOW",
+  WOULD_REQUIRE_APPROVAL: "ALLOW",
 };
 
 const zero = (): Record<SimOutcome, number> => ({ ALLOW: 0, BLOCK: 0, REQUIRE_APPROVAL: 0, RATE_LIMITED: 0 });
@@ -111,7 +114,7 @@ export async function simulateHistory(
   const rows = (
     await ctx.db.all<LogRow>(
       `SELECT id, timestamp, method, path, status, amount, request_snapshot, workspace_id FROM agent_logs
-       WHERE status IN ('ALLOWED', 'BLOCKED', 'QUEUED', 'RATE_LIMITED')${wf.sql}
+       WHERE status IN ('ALLOWED', 'BLOCKED', 'QUEUED', 'RATE_LIMITED', 'WOULD_BLOCK', 'WOULD_REQUIRE_APPROVAL')${wf.sql}
        ORDER BY id DESC LIMIT ?`,
       [...wf.params, limit]
     )

@@ -49,6 +49,12 @@ Usage:
   agent-gateway-sdk help                show this help
   agent-gateway-sdk --version
 
+Policy mode (start, mcp-http and mcp-stdio):
+  --monitor            MONITOR MODE (dry run): evaluate and log every rule, budget and rate limit, but
+                       forward the request. Default-deny and rule blocks are BYPASSED. Lockdown,
+                       approval-only mode, blocked callers and agent keys are still enforced.
+  MONT_MODE            "monitor" or "enforce" (overrides "mode" in config.json; --monitor wins)
+
 Options for mcp-http:
   --upstream <url>     the real MCP endpoint, e.g. http://127.0.0.1:9000/mcp
   --port <n>           proxy port (default 8090); clients connect to http://<host>:<port><path>
@@ -100,6 +106,7 @@ async function start(argv: string[]): Promise<void> {
       "admin-port": { type: "string" },
       "admin-host": { type: "string" },
       "data-dir": { type: "string" },
+      monitor: { type: "boolean" },
     },
     strict: true,
   });
@@ -128,7 +135,7 @@ async function start(argv: string[]): Promise<void> {
     console.log(`Upstream target set to ${parsed.url}${values.target === undefined ? " (from UPSTREAM_URL)" : ""}`);
   }
 
-  const gateway = createAgentGateway({ port: proxyPort, rulesPath, configPath, dbPath, adminPort, adminHost });
+  const gateway = createAgentGateway({ port: proxyPort, rulesPath, configPath, dbPath, adminPort, adminHost, ...monitorOption(values.monitor) });
   await gateway.ready;
 
   // ---- Public proxy listener ----
@@ -166,6 +173,11 @@ async function start(argv: string[]): Promise<void> {
   installShutdown(servers, gateway);
 }
 
+/** --monitor overrides MONT_MODE and config.json; without the flag they decide. Never saved to disk. */
+function monitorOption(flag: boolean | undefined): { mode?: "monitor" } {
+  return flag ? { mode: "monitor" } : {};
+}
+
 function dataPaths(dir: string | undefined): { dataDir: string; rulesPath: string; configPath: string; dbPath: string } {
   const dataDir = path.resolve(dir ?? process.cwd());
   fs.mkdirSync(dataDir, { recursive: true });
@@ -192,6 +204,7 @@ async function mcpHttp(argv: string[]): Promise<void> {
       "admin-host": { type: "string" },
       "data-dir": { type: "string" },
       workspace: { type: "string" },
+      monitor: { type: "boolean" },
     },
     strict: true,
   });
@@ -207,7 +220,7 @@ async function mcpHttp(argv: string[]): Promise<void> {
   if (!mountPath.startsWith("/")) throw new Error("--path must start with /.");
 
   const { dataDir, rulesPath, configPath, dbPath } = dataPaths(values["data-dir"]);
-  const gateway = createAgentGateway({ port, rulesPath, configPath, dbPath, adminPort, adminHost });
+  const gateway = createAgentGateway({ port, rulesPath, configPath, dbPath, adminPort, adminHost, ...monitorOption(values.monitor) });
   await gateway.ready;
 
   const app = createBaseApp();
@@ -250,6 +263,7 @@ async function mcpStdio(argv: string[]): Promise<void> {
       "no-admin": { type: "boolean" },
       "data-dir": { type: "string" },
       workspace: { type: "string" },
+      monitor: { type: "boolean" },
     },
     strict: true,
   });
@@ -258,7 +272,7 @@ async function mcpStdio(argv: string[]): Promise<void> {
   const { rulesPath, configPath, dbPath } = dataPaths(values["data-dir"]);
   const adminPort = parsePort(values["admin-port"], "--admin-port") ?? parsePort(process.env.ADMIN_PORT, "ADMIN_PORT") ?? DEFAULT_ADMIN_PORT;
   const adminHost = values["admin-host"] ?? process.env.ADMIN_HOST ?? "127.0.0.1";
-  const gateway = createAgentGateway({ port: adminPort, rulesPath, configPath, dbPath, adminPort, adminHost });
+  const gateway = createAgentGateway({ port: adminPort, rulesPath, configPath, dbPath, adminPort, adminHost, ...monitorOption(values.monitor) });
   await gateway.ready;
 
   const servers: Server[] = [];

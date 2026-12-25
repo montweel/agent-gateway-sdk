@@ -17,6 +17,9 @@ const TONES: Record<Tone, { badge: string; dot: string }> = {
   amber: { badge: 'bg-amber-50 text-amber-800 ring-amber-600/20', dot: 'bg-amber-500' },
   violet: { badge: 'bg-violet-50 text-violet-700 ring-violet-600/20', dot: 'bg-violet-500' },
   slate: { badge: 'bg-slate-50 text-slate-700 ring-slate-600/20', dot: 'bg-slate-400' },
+  // Monitor mode (dry run): dashed and hollow, so "would block" never reads as "blocked".
+  dryRed: { badge: 'border border-dashed border-red-400 bg-white text-red-700 ring-transparent', dot: 'border border-red-500' },
+  dryAmber: { badge: 'border border-dashed border-amber-500 bg-white text-amber-800 ring-transparent', dot: 'border border-amber-600' },
 }
 
 export function Badge({ tone, children }: { tone: Tone; children: ReactNode }) {

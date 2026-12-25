@@ -68,6 +68,8 @@ function tally(c, r) {
         c.total++;
     switch (r.status) {
         case "ALLOWED":
+        case "WOULD_BLOCK": // monitor mode: forwarded
+        case "WOULD_REQUIRE_APPROVAL":
             c.allowed++;
             break;
         case "BLOCKED":
@@ -125,6 +127,7 @@ function summarize(rows) {
     return {
         ...totals,
         auditRows: rows.length,
+        forwardedInMonitorMode: (byStatus.WOULD_BLOCK ?? 0) + (byStatus.WOULD_REQUIRE_APPROVAL ?? 0),
         byStatus,
         perAgent: [...agents.entries()].map(([agent, c]) => ({ agent, ...c })).sort((x, y) => y.total - x.total || x.agent.localeCompare(y.agent)),
         endUsers: {
@@ -162,6 +165,7 @@ function toLog(ctx, r) {
         detail: r.detail,
         amount: r.amount,
         shadow: r.shadow,
+        policyMode: r.policy_mode === "monitor" ? "monitor" : "enforce",
         request,
         response: parseMaybe(r.response_payload),
         approverEdit: r.original_payload || r.modified_payload ? { original: parseMaybe(r.original_payload), modified: parseMaybe(r.modified_payload) } : null,
@@ -197,6 +201,7 @@ function buildPolicySnapshot(ctx, scoped) {
     const settings = ctx.settings.peek();
     const workspaces = scoped ? [scoped] : ctx.workspaces.list();
     return {
+        policyMode: ctx.policyMode.global().mode,
         workspaces: workspaces.map((ws) => ({
             slug: ws.slug,
             name: ws.name,
@@ -250,7 +255,7 @@ async function buildEvidenceBundle(ctx, scoped, filters, generatedBy) {
     await ctx.ledger.sealPending();
     const verification = await ctx.ledger.verify();
     const wf = (0, protection_1.workspaceFilter)(scoped?.id ?? null);
-    let sql = `SELECT id, timestamp, workspace_id, method, path, status, agent_key, caller_ip, user_agent, action_id, detail, amount, shadow,
+    let sql = `SELECT id, timestamp, workspace_id, method, path, status, agent_key, caller_ip, user_agent, action_id, detail, amount, shadow, policy_mode,
                     end_user, end_user_verified, approved_by, request_snapshot, response_payload, original_payload, modified_payload, prev_hash, row_hash
              FROM agent_logs WHERE 1=1${wf.sql}`;
     const params = [...wf.params];
@@ -376,6 +381,7 @@ function bundleToMarkdown(bundle) {
     ]), "", "Compare the latest row hash with the one in the gateway's daily digest (sent off-box) to confirm the chain was not rewritten as a whole.", "");
     out.push("## 3. Governance & redaction policy snapshot", "");
     out.push(table(["Control", "Setting"], [
+        ["Policy mode", p.policyMode === "monitor" ? "**MONITOR (dry run): rules are logged, not enforced**" : "enforce"],
         ["Response payload capture", p.audit.capturePayloads ? "on" : "off"],
         ["Custom redacted keys", mdEscape(p.audit.redactKeys.join(", ") || "none")],
         ["Always redacted", "passwords, tokens, API keys, Authorization / Bearer values, cookies, JWTs, card numbers, CVV, SSN"],
@@ -389,7 +395,7 @@ function bundleToMarkdown(bundle) {
         const entries = Object.entries(ws.rules);
         out.push(`### Firewall rules: workspace \`${mdEscape(ws.slug)}\` (mode: ${mdEscape(ws.operatingMode)})`, "");
         out.push(entries.length
-            ? table(["Rule", "Mode", "Description"], entries.map(([k, r]) => [mdEscape(k), mdEscape(r.mode), mdEscape(r.description)]))
+            ? table(["Rule", "Mode", "Description"], entries.map(([k, r]) => [mdEscape(k), `${mdEscape(r.mode)}${r.policyMode ? ` (${mdEscape(r.policyMode)})` : ""}`, mdEscape(r.description)]))
             : "No rules: every request is denied by default.", "");
     }
     out.push(`Omitted from this report: ${p.omitted.join("; ")}.`, "");
@@ -397,6 +403,7 @@ function bundleToMarkdown(bundle) {
     out.push(table(["Metric", "Count"], [
         ["Total requests", String(s.total)],
         ["Allowed", String(s.allowed)],
+        ...(s.forwardedInMonitorMode ? [["Of those, forwarded only because of monitor mode (a rule would have stopped them)", String(s.forwardedInMonitorMode)]] : []),
         ["Blocked (rules, rate limits, response guard)", String(s.blocked)],
         ["Held for approval", String(s.heldForApproval)],
         ["Approved by a human", String(s.approved)],

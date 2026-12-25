@@ -25,6 +25,13 @@ const workspaces_1 = require("./workspaces");
  * Both are persistent (SQLite guard_ledger, survive restarts) and race-free inside a process:
  * check-and-record for a rule runs under a per-rule lock, so a burst of 50 concurrent requests
  * cannot all see "budget left" before any of them is recorded. Every failure fails closed.
+ *
+ * Monitor mode (dry run) writes EXACTLY the ledger rows enforce mode would write for the same
+ * traffic: callers commit the undoctored decision. So `spend` is the total of requests that fit the
+ * budget, and stays a faithful simulation: a request that would have been blocked or held is
+ * forwarded but not added (in enforce mode it would not have run, or only once a human approved it).
+ * That extra, real spend is not lost: it is the amount on the WOULD_* audit rows, reported as
+ * moneyMonitored (protection.ts). Switching to enforce therefore starts from the simulated total.
  */
 /** Best-effort money value of a request body, used for audit rows and "money protected" totals. */
 function extractAmount(body) {
@@ -89,7 +96,7 @@ function createGuards(ctx) {
         const row = await timed(ctx.db.get(`SELECT SUM(amount) AS s FROM guard_ledger WHERE rule_key = ? AND kind = 'spend' AND ts >= ?${callerId ? " AND caller = ?" : ""}`, callerId ? [ruleKey, since, callerId] : [ruleKey, since]), "budget lookup");
         return row?.s ?? 0;
     }
-    async function evaluate(ruleKey, rule, decision, body, callerId) {
+    async function evaluate(ruleKey, rule, decision, body, callerId, dryRun = false) {
         const passthrough = { decision, reason: null, commit: async () => undefined, release: () => undefined };
         if (!ruleKey || !rule || (!rule.budget && !rule.dedupe) || decision.mode === "BLOCK")
             return passthrough;
@@ -134,7 +141,9 @@ function createGuards(ctx) {
                         const label = wsMatch ? `${wsMatch[2]} (${ctx.workspaces.get(Number(wsMatch[1]))?.name ?? `workspace ${wsMatch[1]}`})` : ruleKey;
                         ctx.alerts.event("budget", ruleKey, `Spending budget reached on ${label}`, [
                             `Used ${used} of ${spec.max} in the last ${spec.windowMinutes} min${spec.per === "caller" ? ` by ${callerId}` : ""}.`,
-                            `Requests over budget now ${spec.onExceed === "BLOCK" ? "are blocked" : "need your approval"}.`,
+                            dryRun
+                                ? `MONITOR MODE (dry run): requests over budget are still forwarded; enforced, they would ${spec.onExceed === "BLOCK" ? "be blocked" : "need your approval"}.`
+                                : `Requests over budget now ${spec.onExceed === "BLOCK" ? "are blocked" : "need your approval"}.`,
                         ]);
                     }
                     else {

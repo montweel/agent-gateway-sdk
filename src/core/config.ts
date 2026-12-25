@@ -3,6 +3,7 @@ import { DEFAULT_CONFIG, HEADER_NAME_REGEX } from "./constants";
 import { randomHex } from "./crypto";
 import { createFileCache } from "./fileCache";
 import { writeJsonAtomic } from "./utils";
+import { isPolicyMode } from "./policyMode";
 import { COMPLIANCE_TEMPLATE_IDS, cleanFrameworks } from "./complianceTemplates";
 
 interface RawConfigFile extends Partial<GatewayConfig> {
@@ -83,6 +84,10 @@ export function createConfigStore(configPath: string, options: AgentGatewayOptio
       if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
         return { raw: {}, parseError: true };
       }
+      const mode = (parsed as { mode?: unknown }).mode;
+      if (mode !== undefined && !isPolicyMode(mode)) {
+        console.error('config.json "mode" must be "enforce" or "monitor"; it is ignored.');
+      }
       return { raw: parsed as RawConfigFile, parseError: false };
     } catch (err) {
       console.error("Could not parse config.json:", err);
@@ -121,6 +126,7 @@ export function createConfigStore(configPath: string, options: AgentGatewayOptio
     }
 
     return {
+      ...(isPolicyMode(raw.mode) ? { mode: raw.mode } : {}),
       targetUrl: typeof raw.targetUrl === "string" ? raw.targetUrl.trim().replace(/\/+$/, "") : "",
       rateLimitPerMinute:
         typeof raw.rateLimitPerMinute === "number" &&

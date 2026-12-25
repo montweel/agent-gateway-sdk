@@ -13,6 +13,7 @@ import {
 } from "./constants";
 import { ScryptBusyError } from "./crypto";
 import { normalizePolicies, validateBudget, validateDedupe } from "./policy";
+import { isPolicyMode } from "./policyMode";
 
 export function sendError(
   res: Response,
@@ -262,13 +263,18 @@ export function normalizeRule(value: unknown): Rule | null {
   if (value === false) return { mode: "BLOCK", description: "" };
 
   if (typeof value === "object" && value !== null && !Array.isArray(value)) {
-    const v = value as { mode?: unknown; description?: unknown; rateLimit?: unknown; policies?: unknown; budget?: unknown; dedupe?: unknown };
+    const v = value as { mode?: unknown; description?: unknown; rateLimit?: unknown; policies?: unknown; budget?: unknown; dedupe?: unknown; policyMode?: unknown };
     const mode =
       typeof v.mode === "string" && RULE_MODES.includes(v.mode as RuleMode)
         ? (v.mode as RuleMode)
         : "BLOCK";
     const rule: Rule = { mode, description: typeof v.description === "string" ? v.description : "" };
     if (isValidRuleRateLimit(v.rateLimit)) rule.rateLimit = v.rateLimit;
+    // Only ever copied, never defaulted: undefined means "follow the gateway-wide mode".
+    if (isPolicyMode(v.policyMode)) rule.policyMode = v.policyMode;
+    else if (v.policyMode !== undefined && v.policyMode !== null) {
+      console.error('A rule\'s policyMode must be "enforce" or "monitor"; it is ignored and the gateway-wide mode applies.');
+    }
     const policies = normalizePolicies(v.policies);
     if (policies === "invalid") {
       // Fail closed: a rule whose policies cannot be trusted is enforced as BLOCK.

@@ -57,6 +57,12 @@
           "description": "Optional Pro / Agency license key. Community features work without it.",
           "isRequired": false,
           "isSecret": true
+        },
+        {
+          "name": "MONT_MODE",
+          "description": "Optional policy mode: enforce (default) or monitor. Monitor is a dry run: default-deny and rule blocks are bypassed and only logged.",
+          "isRequired": false,
+          "isSecret": false
         }
       ]
     },
@@ -111,6 +117,12 @@
           "description": "Optional agk_ agent key or mws_ workspace key identifying this MCP client.",
           "isRequired": false,
           "isSecret": true
+        },
+        {
+          "name": "MONT_MODE",
+          "description": "Optional policy mode: enforce (default) or monitor. Monitor is a dry run: default-deny and rule blocks are bypassed and only logged.",
+          "isRequired": false,
+          "isSecret": false
         }
       ]
     }

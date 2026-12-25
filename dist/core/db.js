@@ -13,7 +13,7 @@ const CREATE_AGENT_LOGS_SQL = `
     timestamp TEXT NOT NULL,
     method TEXT NOT NULL,
     path TEXT NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ('ALLOWED', 'BLOCKED', 'QUEUED', 'RATE_LIMITED', 'APPROVED', 'REJECTED', 'RESPONSE_BLOCKED', 'RESPONSE_SCRUBBED')),
+    status TEXT NOT NULL CHECK (status IN ('ALLOWED', 'BLOCKED', 'QUEUED', 'RATE_LIMITED', 'APPROVED', 'REJECTED', 'RESPONSE_BLOCKED', 'RESPONSE_SCRUBBED', 'WOULD_BLOCK', 'WOULD_REQUIRE_APPROVAL')),
     user_agent TEXT,
     agent_key TEXT,
     action_id INTEGER,
@@ -31,9 +31,13 @@ const CREATE_AGENT_LOGS_SQL = `
     approved_by TEXT,
     response_payload TEXT,
     response_pending INTEGER,
-    end_user_verified INTEGER
+    end_user_verified INTEGER,
+    policy_mode TEXT
   )
 `;
+/** Every status the code writes must be in the table's CHECK. */
+const AGENT_LOG_STATUSES = ["QUEUED", "RATE_LIMITED", "APPROVED", "REJECTED", "RESPONSE_BLOCKED", "RESPONSE_SCRUBBED", "WOULD_BLOCK", "WOULD_REQUIRE_APPROVAL"];
+const agentLogsCurrent = (sql) => AGENT_LOG_STATUSES.every((s) => sql.includes(`'${s}'`));
 // v2.0 multi-tenant workspaces. Row 1 is the "default" workspace: rules.json, config.json's
 // targetUrl and the global notification settings, so a v1.x install keeps working unchanged.
 const CREATE_WORKSPACES_SQL = `
@@ -93,6 +97,8 @@ const AGENT_LOGS_EXTRA_COLUMNS = {
     response_pending: "INTEGER",
     // 1 = the identity proxy vouched for end_user (SSO shared secret), 0 = agent-claimed. Hashed.
     end_user_verified: "INTEGER",
+    // v2.3: "monitor" on rows decided in monitor mode, else NULL (enforced). Hashed when set.
+    policy_mode: "TEXT",
 };
 const PENDING_EXTRA_COLUMNS = {
     expires_at: "INTEGER",
@@ -116,6 +122,9 @@ const PENDING_EXTRA_COLUMNS = {
     patch_encrypted: "TEXT",
     end_user: "TEXT",
     end_user_verified: "INTEGER",
+    // v2.3: "monitor" when the emergency switch held a request whose rule was in monitor mode; NULL =
+    // held while enforced. approvals.ts only waives a rule's BLOCK for the former.
+    policy_mode: "TEXT",
 };
 const CREATE_BLOCKED_CALLERS_SQL = `
   CREATE TABLE IF NOT EXISTS blocked_callers (
@@ -161,7 +170,8 @@ const CREATE_PENDING_ACTIONS_SQL = `
     modified_query TEXT,
     patch_encrypted TEXT,
     end_user TEXT,
-    end_user_verified INTEGER
+    end_user_verified INTEGER,
+    policy_mode TEXT
   )
 `;
 const CREATE_USERS_SQL = `
@@ -238,11 +248,17 @@ function createDatabase(dbPath) {
      * SQLite cannot change a CHECK constraint in place, so a table whose schema is
      * out of date is rebuilt: rename, create the new one, copy the shared columns, drop.
      * `extra` supplies values for columns the old table did not have (name -> SQL literal).
+     * `isCurrent` is re-checked once the write lock is held: another process sharing the database
+     * (several mcp-stdio sessions starting together) may have migrated it while we waited.
      */
-    async function rebuildTable(table, createSql, extra = {}) {
-        console.log(`Migrating ${table} to the new schema...`);
+    async function rebuildTable(table, createSql, extra = {}, isCurrent) {
         await run("BEGIN IMMEDIATE");
         try {
+            if (isCurrent?.((await tableSql(table)) ?? "")) {
+                await run("COMMIT");
+                return;
+            }
+            console.log(`Migrating ${table} to the new schema...`);
             const oldCols = (await all(`PRAGMA table_info(${table})`)).map((c) => c.name);
             await run(`ALTER TABLE ${table} RENAME TO ${table}_old`);
             await run(createSql);
@@ -267,31 +283,37 @@ function createDatabase(dbPath) {
     async function hasColumn(table, column) {
         return (await all(`PRAGMA table_info(${table})`)).some((c) => c.name === column);
     }
+    /** Adds a missing column. Another process starting on the same database may add it first. */
+    async function addColumn(table, column, type) {
+        if (await hasColumn(table, column))
+            return;
+        try {
+            await run(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+        }
+        catch (err) {
+            if (!(await hasColumn(table, column)))
+                throw err;
+        }
+    }
     async function init() {
         // WAL lets readers and the single writer work at the same time, NORMAL
-        // sync is safe with WAL, and busy_timeout waits instead of failing fast.
+        // sync is safe with WAL, and busy_timeout waits instead of failing fast. The timeout comes
+        // first: another process may be migrating the same file right now.
+        await run("PRAGMA busy_timeout = 5000");
         await run("PRAGMA journal_mode = WAL");
         await run("PRAGMA synchronous = NORMAL");
-        await run("PRAGMA busy_timeout = 5000");
         await run("PRAGMA foreign_keys = ON");
         // ---- agent_logs: the CHECK must list every status the code writes ----
         const logsSql = await tableSql("agent_logs");
         if (logsSql === undefined) {
             await run(CREATE_AGENT_LOGS_SQL);
         }
-        else if (!logsSql.includes("'QUEUED'") ||
-            !logsSql.includes("'RATE_LIMITED'") ||
-            !logsSql.includes("'APPROVED'") ||
-            !logsSql.includes("'REJECTED'") ||
-            !logsSql.includes("'RESPONSE_BLOCKED'") ||
-            !logsSql.includes("'RESPONSE_SCRUBBED'")) {
+        else if (!agentLogsCurrent(logsSql)) {
             // Values are copied unchanged (row hashes included), so a sealed ledger still verifies.
-            await rebuildTable("agent_logs", CREATE_AGENT_LOGS_SQL);
+            await rebuildTable("agent_logs", CREATE_AGENT_LOGS_SQL, {}, agentLogsCurrent);
         }
         for (const [column, type] of Object.entries(AGENT_LOGS_EXTRA_COLUMNS)) {
-            if (!(await hasColumn("agent_logs", column))) {
-                await run(`ALTER TABLE agent_logs ADD COLUMN ${column} ${type}`);
-            }
+            await addColumn("agent_logs", column, type);
         }
         // ---- pending_actions: approval state machine + expiry ----
         const pendingSql = await tableSql("pending_actions");
@@ -305,9 +327,7 @@ function createDatabase(dbPath) {
             });
         }
         for (const [column, type] of Object.entries(PENDING_EXTRA_COLUMNS)) {
-            if (!(await hasColumn("pending_actions", column))) {
-                await run(`ALTER TABLE pending_actions ADD COLUMN ${column} ${type}`);
-            }
+            await addColumn("pending_actions", column, type);
         }
         // Kill-switch list (Revoke & Block Caller).
         await run(CREATE_BLOCKED_CALLERS_SQL);

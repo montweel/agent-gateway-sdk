@@ -33,6 +33,12 @@ export declare function scheduleFor(ctx: GatewayContext, workspace: Workspace | 
     timezone: string;
 };
 /**
+ * What the emergency switch alone demands for this request: BLOCK (lockdown), REQUIRE_APPROVAL
+ * (approval-only, writes), or null. Enforced even in monitor mode, unlike business hours, which are
+ * routine policy.
+ */
+export declare function emergencyFloor(ctx: GatewayContext, method: string, kind: "http" | "mcp", workspace?: Workspace): PolicyDecision | null;
+/**
  * Applies lockdown / approval-only / business hours to a rule decision.
  * `kind` "mcp": tool calls cannot be told apart as reads, so approval-only holds all of them.
  */

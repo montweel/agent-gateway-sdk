@@ -17,6 +17,13 @@ import type { Db } from "./db";
  * user was vouched for by the identity proxy (end_user_verified = 1), `true` is appended to that
  * element, so turning an agent-claimed user into a "verified" one breaks the chain.
  *
+ * Monitor mode (v2.3): a row decided in monitor mode has policy_mode = "monitor" and the canonical
+ * array gets one more element, ["policy_mode", "monitor"]. It is tagged and has two items, so it
+ * cannot be confused with the attribution element (three or four). Enforced rows have policy_mode
+ * NULL and hash exactly as in v2.2, so older ledgers still verify; setting or clearing the column
+ * on a sealed row breaks the chain. (A pre-2.3 process does not know the column: do not let one
+ * share the database once monitor mode is in use.)
+ *
  * Response capture: an ALLOWED row is written BEFORE the request is forwarded (fail-closed), so its
  * response arrives later. Such a row is written with response_pending = 1; the sealer stops at it
  * (rows are always sealed in id order) until the response lands or RESPONSE_CAPTURE_GRACE_MS
@@ -58,12 +65,13 @@ export interface LedgerRow {
     end_user_verified: number | null;
     approved_by: string | null;
     response_payload: string | null;
+    policy_mode: string | null;
     /** Not hashed: 1 while the row waits for its response (see the header comment). */
     response_pending: number | null;
     prev_hash: string | null;
     row_hash: string | null;
 }
-type Attribution = "end_user" | "end_user_verified" | "approved_by" | "response_payload";
+type Attribution = "end_user" | "end_user_verified" | "approved_by" | "response_payload" | "policy_mode";
 type HashInput = Omit<LedgerRow, "prev_hash" | "row_hash" | "response_pending" | Attribution> & Partial<Pick<LedgerRow, Attribution>>;
 export declare function computeRowHash(prevHash: string, r: HashInput): string;
 export interface ChainPoint {

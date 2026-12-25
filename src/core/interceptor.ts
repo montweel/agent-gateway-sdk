@@ -21,7 +21,8 @@ import type { InspectOutcome } from "./proxy";
 import { bucketIp } from "./rateLimit";
 import { buildSnapshot, createAudit, discardPending, queuePending } from "./pendingQueue";
 import type { Audit, Caller } from "./pendingQueue";
-import { applyOperatingMode } from "./operatingMode";
+import { applyOperatingMode, emergencyFloor } from "./operatingMode";
+import { applyMonitor } from "./policyMode";
 import { callerIdOf, extractAmount } from "./guards";
 import { extractBody, failClosed, normalizePath, sendCaughtError, sendError, withTimeout } from "./utils";
 import { resolveWorkspace, scopedRuleKey, splitWorkspacePath } from "./workspaces";
@@ -63,6 +64,8 @@ interface Scope {
   cleanPath: string;
   /** Path + query forwarded upstream / queued for replay, workspace prefix removed. */
   forwardUrl: string;
+  /** Monitor mode: the request is over its rate limit but goes on; why, for the audit row. */
+  overLimit?: string | null;
 }
 
 /**
@@ -78,6 +81,10 @@ interface Scope {
  *   7. rule + payload policy (default deny) -> shadow / operating mode / budgets & dedupe
  *                            -> block / queue for approval / allow
  *   8. response guard        (optional: bulk-dump and secret breaker on what comes back)
+ *
+ * MONITOR MODE (policyMode.ts) changes the outcome of steps 3 and 7 only: what they would refuse or
+ * hold is forwarded and audited as WOULD_BLOCK / WOULD_REQUIRE_APPROVAL. Lockdown, approval-only
+ * mode, steps 1, 2, 4, 5, 6 and 8, and the contract below apply unchanged.
  *
  * FAIL-CLOSED CONTRACT. A request is forwarded (next() or the upstream proxy) only after
  * every step above succeeded AND its ALLOWED audit row is durably written. Any thrown
@@ -263,21 +270,26 @@ export function createInterceptor(ctx: GatewayContext): RequestHandler {
       // Shadow ("dry run") rules are enforced as ALLOW; what they would have done is recorded.
       const { decision: ruleDecision, shadow } = splitShadow(raw);
       // Shop-wide / client-wide modes (lockdown, approval-only, business hours) on top of the rule...
-      const moded = applyOperatingMode(ctx, ruleDecision, req.method, "http", workspace);
+      const monitored = ctx.policyMode.forRule(entry?.rule) === "monitor";
+      const moded: PolicyDecision = scope.overLimit
+        ? { mode: "BLOCK", matched: `rate-limit: ${scope.overLimit}` } // monitor mode only: stopped before the rules, as in enforce mode
+        : applyOperatingMode(ctx, ruleDecision, req.method, "http", workspace);
       // ...then cross-request guards (spending budget, duplicate protection), per workspace.
-      const guard = await ctx.guards.evaluate(entry ? scopedRuleKey(wsId, entry.key) : null, entry?.rule ?? null, moded, req.body, callerId);
+      const guard = await ctx.guards.evaluate(entry ? scopedRuleKey(wsId, entry.key) : null, entry?.rule ?? null, moded, req.body, callerId, monitored);
       const amount = extractAmount(req.body);
       try {
-        const decision = guard.decision;
-        const why = guard.reason ? `${decision.matched}: ${guard.reason}` : decision.matched;
+        const outcome = applyMonitor(monitored, guard.decision, monitored ? emergencyFloor(ctx, req.method, "http", workspace) : null);
+        const { decision, would } = outcome;
+        const reason = outcome.note ?? guard.reason;
+        const why = reason ? `${decision.matched}: ${reason}` : decision.matched;
 
-        if (decision.mode === "BLOCK") {
+        if (!would && decision.mode === "BLOCK") {
           await audit.logRefusal({ method: req.method, path: cleanPath, status: "BLOCKED", caller, userAgent: caller.userAgent, detail: why, amount, workspaceId: wsId, snapshot: snapshot() });
           res.status(403).json({ error: "Forbidden", message: blockMessage(decision.matched, cleanPath, guard.reason), path: cleanPath });
           return;
         }
 
-        if (decision.mode === "REQUIRE_APPROVAL") {
+        if (!would && decision.mode === "REQUIRE_APPROVAL") {
           const queued = await queuePending(ctx, audit, {
             kind: "http",
             method: req.method,
@@ -292,6 +304,7 @@ export function createInterceptor(ctx: GatewayContext): RequestHandler {
             matched: why,
             amount,
             workspace,
+            policyMode: monitored ? "monitor" : null,
             snapshot: snapshot(),
           });
           if (!queued.ok) {
@@ -319,7 +332,8 @@ export function createInterceptor(ctx: GatewayContext): RequestHandler {
         }
 
         // ALLOW: the budget / duplicate record and the audit row must be durable BEFORE the
-        // request leaves the gateway.
+        // request leaves the gateway. In monitor mode commit() records what enforce mode would have
+        // (nothing for a would-be block; see guards.ts).
         await guard.commit(null);
         guard.release(); // recorded: the next request on this rule may be checked now
         const shadowNote = shadow ? `shadow: would have ${shadow === "BLOCK" ? "blocked" : "held for approval"} (${ruleDecision.matched})` : null;
@@ -327,13 +341,15 @@ export function createInterceptor(ctx: GatewayContext): RequestHandler {
         const logId = await audit.logStrict({
           method: req.method,
           path: cleanPath,
-          status: "ALLOWED",
+          status: would?.status ?? "ALLOWED",
           caller,
           userAgent: caller.userAgent,
-          detail: shadowNote ?? (decision.matched === "rule" ? null : decision.matched),
+          // "default-deny" stays bare: the unknown-endpoint filters match it exactly.
+          detail: would ? (entry ? `${why} [rule ${entry.key}]` : why) : shadowNote ?? (decision.matched === "rule" ? null : decision.matched),
           amount,
           workspaceId: wsId,
-          shadow,
+          shadow: would?.shadow ?? shadow,
+          policyMode: monitored ? "monitor" : null,
           snapshot: snapshot(),
           responsePending: captureOn,
         });
@@ -365,6 +381,9 @@ export function createInterceptor(ctx: GatewayContext): RequestHandler {
 
         let caller: Caller | null = null;
         let scope: Scope | null = null;
+        // Monitor mode, over the limit: the 429 to send if one of the enforced checks below refuses
+        // the caller anyway, so a blocked or unauthenticated flood is still throttled.
+        let throttle: (() => void) | null = null;
         if (!isReplay) {
           const config = ctx.config.load();
           const rawIp = req.ip ?? req.socket.remoteAddress ?? "unknown";
@@ -423,7 +442,7 @@ export function createInterceptor(ctx: GatewayContext): RequestHandler {
           const rate = customLimit
             ? ctx.limiters.checkRateLimit(rawIp, customLimit, scopedRuleKey(workspace.id, matched!.key))
             : ctx.limiters.checkRateLimit(rawIp, config.rateLimitPerMinute);
-          if (rate.limited) {
+          const sendLimited = (): void => {
             // One log row per client per window, not one per rejected request.
             if (rate.firstLimited) {
               void audit
@@ -444,7 +463,16 @@ export function createInterceptor(ctx: GatewayContext): RequestHandler {
               message: `Rate limit of ${effectiveLimit} requests per minute exceeded.`,
               retryAfterSeconds: rate.retryAfterSec,
             });
-            return;
+          };
+          if (rate.limited) {
+            // While the emergency switch is on, limits are enforced as usual: they protect the queue.
+            const monitored = ctx.policyMode.forRule(matched?.rule) === "monitor" && !emergencyFloor(ctx, req.method, "http", workspace);
+            if (!monitored) {
+              sendLimited();
+              return;
+            }
+            throttle = sendLimited;
+            scope.overLimit = `over ${effectiveLimit} requests per minute`;
           }
 
           caller = { ...anonymous };
@@ -459,6 +487,7 @@ export function createInterceptor(ctx: GatewayContext): RequestHandler {
               caller.agentKeyId = info.id;
               caller.agentKeyPrefix = rawKey.slice(0, AGENT_KEY_PREFIX.length + 4);
             } else if (config.requireAgentApiKey && !resolved.authenticatedByKey) {
+              if (throttle) return throttle();
               await audit.logRefusal({ method: req.method, path: cleanPath, status: "BLOCKED", caller, userAgent, detail: "missing or invalid agent key", workspaceId: workspace.id });
               res.setHeader("WWW-Authenticate", 'Bearer realm="agent-gateway"');
               sendError(res, 401, "Unauthorized", "A valid agent API key is required. Send it as x-agent-key or Authorization: Bearer agk_...");
@@ -472,6 +501,7 @@ export function createInterceptor(ctx: GatewayContext): RequestHandler {
           // 5. Kill-switch: callers blocked via "Revoke & Block Caller".
           const blocked = ctx.blocklist.match({ ip: rawIp, agentKeyId: caller.agentKeyId });
           if (blocked) {
+            if (throttle) return throttle();
             await audit.logRefusal({
               method: req.method,
               path: cleanPath,

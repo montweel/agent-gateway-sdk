@@ -6,6 +6,7 @@ exports.modeLabel = modeLabel;
 exports.summaryLines = summaryLines;
 const types_1 = require("./types");
 const constants_1 = require("./constants");
+const policyMode_1 = require("./policyMode");
 /** SQL filter for one workspace (rows from before v2 have NULL = the default workspace). */
 function workspaceFilter(workspaceId, column = "workspace_id") {
     if (workspaceId === null || workspaceId === undefined)
@@ -24,7 +25,8 @@ async function buildSummary(ctx, hours, workspaceId = null) {
         if (types_1.LOG_STATUSES.includes(r.status))
             counts[r.status] = r.n;
     const money = await ctx.db.get(`SELECT SUM(CASE WHEN status IN ('BLOCKED', 'REJECTED') THEN amount END) AS protected,
-            SUM(CASE WHEN status IN ('ALLOWED', 'APPROVED') THEN amount END) AS executed
+            SUM(CASE WHEN status IN ('ALLOWED', 'APPROVED', 'WOULD_BLOCK', 'WOULD_REQUIRE_APPROVAL') THEN amount END) AS executed,
+            SUM(CASE WHEN status IN ('WOULD_BLOCK', 'WOULD_REQUIRE_APPROVAL') THEN amount END) AS monitored
      FROM agent_logs WHERE timestamp >= ? AND amount IS NOT NULL${wf.sql}`, [since, ...wf.params]);
     const shadow = await ctx.db.get(`SELECT SUM(CASE WHEN shadow = 'BLOCK' THEN 1 ELSE 0 END) AS block, SUM(CASE WHEN shadow = 'APPROVAL' THEN 1 ELSE 0 END) AS hold
      FROM agent_logs WHERE timestamp >= ? AND shadow IS NOT NULL${wf.sql}`, [since, ...wf.params]);
@@ -43,6 +45,8 @@ async function buildSummary(ctx, hours, workspaceId = null) {
     if (ws && !ws.isDefault && ws.mode !== "normal" && (globalEmergency.mode === "normal" || (globalEmergency.mode === "approval_only" && ws.mode === "lockdown"))) {
         emergency = { mode: ws.mode, reason: ws.modeReason, changedBy: ws.modeChangedBy, changedAt: ws.modeChangedAt };
     }
+    const ruleSets = (workspaceId === null ? ctx.workspaces.list().map((w) => w.id) : [workspaceId]).map((id) => ctx.workspaces.rules(id));
+    const ownMode = (mode) => ruleSets.reduce((n, r) => n + (0, policyMode_1.rulesWithMode)(r, mode).length, 0);
     return {
         windowHours: hours,
         since,
@@ -50,6 +54,8 @@ async function buildSummary(ctx, hours, workspaceId = null) {
         counts,
         moneyProtected: round(money?.protected),
         moneyExecuted: round(money?.executed),
+        moneyMonitored: round(money?.monitored),
+        policyMode: { ...ctx.policyMode.global(), monitoredRules: ownMode("monitor"), enforcedRules: ownMode("enforce") },
         pending: pending?.n ?? 0,
         emergency,
         globalEmergency,
@@ -72,11 +78,21 @@ function summaryLines(s) {
         `Money protected: ${fmt(s.moneyProtected)} · executed: ${fmt(s.moneyExecuted)}`,
         `Waiting for approval: ${s.pending}`,
     ];
+    if (s.policyMode.mode === "monitor")
+        lines.unshift("⚠️ MONITOR MODE (DRY RUN): default-deny and rule blocks are bypassed, only logged");
+    else if (s.policyMode.monitoredRules > 0)
+        lines.push(`Monitor mode (dry run) on ${s.policyMode.monitoredRules} rule(s)`);
+    if (c.WOULD_BLOCK + c.WOULD_REQUIRE_APPROVAL > 0) {
+        lines.push(`Monitor mode forwarded: ${c.WOULD_BLOCK} would have been blocked · ${c.WOULD_REQUIRE_APPROVAL} would have been held · amount: ${fmt(s.moneyMonitored)}`);
+    }
     if (c.RESPONSE_BLOCKED + c.RESPONSE_SCRUBBED > 0) {
         lines.push(`Response guard: ${c.RESPONSE_BLOCKED} responses withheld · ${c.RESPONSE_SCRUBBED} scrubbed`);
     }
-    if (s.shadow.wouldBlock + s.shadow.wouldHold > 0) {
-        lines.push(`Shadow rules: ${s.shadow.wouldBlock} would have been blocked · ${s.shadow.wouldHold} would have been held`);
+    // The shadow counters include monitor mode, which has its own line above.
+    const shadowBlock = s.shadow.wouldBlock - c.WOULD_BLOCK;
+    const shadowHold = s.shadow.wouldHold - c.WOULD_REQUIRE_APPROVAL;
+    if (shadowBlock + shadowHold > 0) {
+        lines.push(`Shadow rules: ${shadowBlock} would have been blocked · ${shadowHold} would have been held`);
     }
     for (const b of s.budgets) {
         lines.push(`Budget ${b.workspaceId !== constants_1.DEFAULT_WORKSPACE_ID ? `[${b.workspaceSlug}] ` : ""}${b.ruleKey}: ${fmt(b.spent)} / ${fmt(b.max)} per ${b.windowMinutes} min${b.per === "caller" ? " (per agent)" : ""}`);

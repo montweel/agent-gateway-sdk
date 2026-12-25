@@ -1,5 +1,5 @@
 import type { AgentGateway, AgentGatewayOptions } from "./types";
-export type { AgentGateway, AgentGatewayOptions, AuthUser, GatewayConfig, GatewaySettings, PolicyCondition, PolicyOperator, PolicyTier, Rule, RuleMode, Rules, UserRole, } from "./types";
+export type { AgentGateway, AgentGatewayOptions, AuthUser, GatewayConfig, GatewaySettings, PolicyCondition, PolicyMode, PolicyOperator, PolicyTier, Rule, RuleMode, Rules, UserRole, } from "./types";
 export { evaluateRule, validatePolicies } from "./policy";
 export { signWebhookBody } from "./notify";
 export { readPersistedListenPort } from "./settingsStore";

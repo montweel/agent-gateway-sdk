@@ -133,6 +133,7 @@ Licenses are offline Ed25519 keys and nothing phones home. Every new install get
 | Lockdown / Approval-only switch, business hours, alerts & daily digest | ✅ | ✅ | ✅ |
 | PII & secret scrubber, outbound response guard, CSV export | ✅ | ✅ | ✅ |
 | Shadow (dry-run) rules & Policy Time-Machine replay | ✅ | ✅ | ✅ |
+| **Monitor mode** (dry run for the whole gateway or one rule) | ✅ | ✅ | ✅ |
 | **Hash-Chained Audit Ledger**: every row chained | ✅ | ✅ | ✅ |
 | **Compliance audit trail**: response capture, custom redaction keys, end-user & approver attribution | ✅ | ✅ | ✅ |
 | **Industry compliance templates** (Fintech, Retail, Travel, Custom) | ✅ | ✅ | ✅ |
@@ -187,6 +188,31 @@ Rule keys are `"/api/x"` (any method), `"POST /api/x"` (one method), or wildcard
 - **Spending budgets** cap the *total* an agent can move on its own. Twenty $90 refunds all pass an "≤ $100" tier; a $300/hour budget stops the fourth. Budgets can be global or per agent, are stored in SQLite, and are race-free under bursts. A missing or text amount counts as over budget.
 - **Duplicate protection** refuses (or holds) a second action with the same field values while the first is allowed, waiting or done. A rejected attempt doesn't block a legitimate retry.
 - **Starter policy packs** (E-commerce & Shopify, Stripe & FinTech, Internal CRUD) install in one click.
+
+#### Monitor mode (dry run)
+
+See what your rules *would* do on live traffic before you enforce them. Every rule, budget and rate limit is evaluated, but the request is forwarded and logged as `WOULD_BLOCK` or `WOULD_REQUIRE_APPROVAL`, with the rule and the reason.
+
+> **Warning:** gateway-wide monitor mode bypasses default-deny and rule blocks. Endpoints and tools you never listed are forwarded too. The startup log and a banner on every dashboard tab say so.
+
+| Set it with | Scope |
+|---|---|
+| `"policyMode": "monitor"` or `"enforce"` on a rule | that rule only; always wins |
+| `--monitor` (`start`, `mcp-http`, `mcp-stdio`) or `createAgentGateway({ mode: "monitor" })` | the gateway, until restart |
+| `MONT_MODE=monitor` | the gateway |
+| `"mode": "monitor"` in `config.json` | the gateway |
+
+The first one that is set wins, top to bottom; the default is `enforce`. To test one new rule while everything else stays enforced:
+
+```json
+"POST /api/refund": { "mode": "BLOCK", "policyMode": "monitor" }
+```
+
+- **Always enforced:** lockdown, approval-only mode, blocked callers, agent keys, workspace and license checks, malformed or oversized requests (including non-JSON bodies on payload-policy routes), the response guard, and fail-closed errors. Business hours are simulated.
+- **Approval-only mode** holds every write even in monitor mode, including writes whose rule says `BLOCK`. A human can release them.
+- **Budgets** count what enforce mode would have counted. A request that would have been stopped is forwarded but not added to the budget; its amount is reported separately (`moneyMonitored` in `GET /protection/summary`).
+- **Filters:** `GET /logs?status=WOULD_BLOCK`, `status=WOULD_REQUIRE_APPROVAL`, or `shadow=1` for every dry-run hit. `SHADOW_*` rules work as before (logged as `ALLOWED` with a shadow marker).
+- **Upgrading from 2.2 or older:** `logs.db` is migrated on first start and existing rows keep their hashes. Restart *every* gateway process that shares the data folder before using monitor mode. An older process does not know the `policy_mode` column and could seal a monitor row with a hash that fails verification; for the same reason, a ledger with monitor rows does not verify after downgrading.
 
 ### 2. Humans in the loop, from anywhere
 

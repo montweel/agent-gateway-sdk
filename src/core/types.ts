@@ -10,6 +10,8 @@ import type { Request, RequestHandler, Router } from "express";
  */
 export type RuleMode = "ALLOW" | "BLOCK" | "REQUIRE_APPROVAL" | "SHADOW_BLOCK" | "SHADOW_APPROVAL";
 export type UserRole = "admin" | "viewer";
+/** "enforce" (default) or "monitor" (dry run: evaluate and log, but forward). See policyMode.ts. */
+export type PolicyMode = "enforce" | "monitor";
 
 /**
  * Payload policy operators. Numeric operators need a finite number: body values must
@@ -48,6 +50,11 @@ export interface Rule {
   budget?: BudgetSpec;
   /** Refuses the same action twice (e.g. a second refund for the same orderId). */
   dedupe?: DedupeSpec;
+  /**
+   * Overrides the gateway-wide mode for this rule only. Stays undefined when it is not set: filling
+   * in "enforce" would silently exempt the rule from --monitor / MONT_MODE.
+   */
+  policyMode?: PolicyMode;
 }
 export type Rules = Record<string, Rule>;
 
@@ -176,6 +183,11 @@ export interface PrivacySettings {
 }
 
 export interface GatewayConfig {
+  /**
+   * Gateway-wide policy mode as written in config.json; undefined = not set (enforce). --monitor and
+   * MONT_MODE override it without appearing here: ask ctx.policyMode for the effective mode.
+   */
+  mode?: PolicyMode;
   targetUrl: string;
   rateLimitPerMinute: number;
   /** When true, /api/* requests need a valid agent key (x-agent-key or Bearer agk_...). */
@@ -226,6 +238,11 @@ export interface AgentGatewayOptions {
    * targetUrl is set. Default: 3000.
    */
   port?: number;
+  /**
+   * "monitor" = dry run: rules, budgets and rate limits are evaluated and logged but not enforced.
+   * Overrides MONT_MODE and config.json "mode". Rules with their own policyMode keep it.
+   */
+  mode?: PolicyMode;
   /** Where rules are stored. Default: ./rules.json in the working directory. */
   rulesPath?: string;
   /** Where config is stored. Default: ./config.json in the working directory. */
@@ -317,9 +334,13 @@ export type LogStatus =
   /** The request ran, but its upstream response was withheld (502 Response Policy Violation). */
   | "RESPONSE_BLOCKED"
   /** The request ran; secrets were masked / bulk arrays truncated in the response. */
-  | "RESPONSE_SCRUBBED";
+  | "RESPONSE_SCRUBBED"
+  /** Monitor mode: the request was FORWARDED; enforced, it would have been refused. */
+  | "WOULD_BLOCK"
+  /** Monitor mode: the request was FORWARDED; enforced, it would have waited for a human. */
+  | "WOULD_REQUIRE_APPROVAL";
 
-export const LOG_STATUSES: LogStatus[] = ["ALLOWED", "BLOCKED", "QUEUED", "RATE_LIMITED", "APPROVED", "REJECTED", "RESPONSE_BLOCKED", "RESPONSE_SCRUBBED"];
+export const LOG_STATUSES: LogStatus[] = ["ALLOWED", "BLOCKED", "QUEUED", "RATE_LIMITED", "APPROVED", "REJECTED", "RESPONSE_BLOCKED", "RESPONSE_SCRUBBED", "WOULD_BLOCK", "WOULD_REQUIRE_APPROVAL"];
 
 export type PendingStatus = "PENDING" | "EXECUTING" | "APPROVED" | "REJECTED" | "FAILED" | "EXPIRED";
 
@@ -367,6 +388,8 @@ export interface PendingRow {
   end_user: string | null;
   /** 1 = vouched for by the identity proxy (SSO shared secret), 0 = agent-claimed, NULL = no end user. */
   end_user_verified: number | null;
+  /** "monitor" = held while its rule was in monitor mode; NULL = held while enforced. */
+  policy_mode: string | null;
 }
 
 export interface BlockedCallerRow {

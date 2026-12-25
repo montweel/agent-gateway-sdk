@@ -1,6 +1,7 @@
 import type { NextFunction, Request, Response, Router } from "express";
 import type { GatewayContext } from "../context";
 import type { LogStatus } from "../types";
+import { LOG_STATUSES } from "../types";
 import { escapeLike, sendError, sendInternalError } from "../utils";
 import { workspaceFilter } from "../protection";
 import { readScope } from "./scope";
@@ -14,8 +15,6 @@ const WINDOWS: Record<string, { spanMs: number; stepMs: number }> = {
   "1w": { spanMs: 7 * 24 * 60 * 60_000, stepMs: 24 * 60 * 60_000 },
 };
 
-const LOG_STATUSES: LogStatus[] = ["ALLOWED", "BLOCKED", "QUEUED", "RATE_LIMITED", "APPROVED", "REJECTED", "RESPONSE_BLOCKED", "RESPONSE_SCRUBBED"];
-
 interface AnalyticsBucket {
   hour: string;
   ALLOWED: number;
@@ -26,6 +25,8 @@ interface AnalyticsBucket {
   REJECTED: number;
   RESPONSE_BLOCKED: number;
   RESPONSE_SCRUBBED: number;
+  WOULD_BLOCK: number;
+  WOULD_REQUIRE_APPROVAL: number;
   total: number;
 }
 
@@ -42,8 +43,9 @@ const AGENT_LABEL_SQL = `COALESCE(NULLIF(TRIM(user_agent), ''), '${UNKNOWN_AGENT
  *   action_id               the approval / request id (#736 in Telegram and Pending Approvals)
  *   user_agent              exact, as labelled in analytics (UNKNOWN_AGENT_LABEL = none recorded)
  *   from, to                ISO timestamps
- *   shadow=1                only shadow-mode hits
- *   unknown=1               only calls that matched no rule (default deny)
+ *   shadow=1                only requests forwarded although a rule would have stopped them
+ *                           (SHADOW_* rules and monitor mode)
+ *   unknown=1               only calls that matched no rule (default deny; forwarded in monitor mode)
  */
 export function logFilterSql(query: Request["query"]): { sql: string; params: unknown[] } {
   const { status, method, search, path, action_id, user_agent, from, to, shadow, unknown } = query;
@@ -52,9 +54,9 @@ export function logFilterSql(query: Request["query"]): { sql: string; params: un
   const text = (v: unknown): string | null => (typeof v === "string" && v.trim() !== "" ? v.trim() : null);
 
   if (shadow === "1" || shadow === "true") sql += " AND shadow IS NOT NULL";
-  // Unknown endpoints: calls that matched no rule and were refused by default deny
+  // Unknown endpoints: calls that matched no rule and were refused by default deny (or would have been, in monitor mode)
   // (see interceptor.ts and toolGuard.ts, which write exactly these details).
-  if (unknown === "1" || unknown === "true") sql += " AND status = 'BLOCKED' AND detail IN ('default-deny', 'mcp default-deny')";
+  if (unknown === "1" || unknown === "true") sql += " AND status IN ('BLOCKED', 'WOULD_BLOCK') AND detail IN ('default-deny', 'mcp default-deny')";
   if (text(status)) {
     sql += " AND status = ?";
     params.push(text(status)!.toUpperCase());
@@ -255,7 +257,7 @@ export function registerLogRoutes(router: Router, ctx: GatewayContext): void {
            method,
            path,
            COUNT(*) AS total,
-           SUM(CASE WHEN status IN ('ALLOWED', 'APPROVED') THEN 1 ELSE 0 END) AS allowed,
+           SUM(CASE WHEN status IN ('ALLOWED', 'APPROVED', 'WOULD_BLOCK', 'WOULD_REQUIRE_APPROVAL') THEN 1 ELSE 0 END) AS allowed,
            SUM(CASE WHEN status IN ('BLOCKED', 'RATE_LIMITED', 'REJECTED', 'PENDING') THEN 1 ELSE 0 END) AS intervened
          FROM (
            SELECT method, path, status FROM agent_logs WHERE timestamp >= ? AND status != 'QUEUED'${wf.sql}
@@ -278,7 +280,7 @@ export function registerLogRoutes(router: Router, ctx: GatewayContext): void {
         `SELECT
            ${AGENT_LABEL_SQL} AS agent,
            COUNT(*) AS total,
-           SUM(CASE WHEN status IN ('ALLOWED', 'APPROVED') THEN 1 ELSE 0 END) AS allowed,
+           SUM(CASE WHEN status IN ('ALLOWED', 'APPROVED', 'WOULD_BLOCK', 'WOULD_REQUIRE_APPROVAL') THEN 1 ELSE 0 END) AS allowed,
            SUM(CASE WHEN status IN ('BLOCKED', 'RATE_LIMITED', 'REJECTED') THEN 1 ELSE 0 END) AS intervened
          FROM agent_logs
          WHERE timestamp >= ? AND status != 'QUEUED'${wf.sql}
@@ -300,6 +302,8 @@ export function registerLogRoutes(router: Router, ctx: GatewayContext): void {
           REJECTED: 0,
           RESPONSE_BLOCKED: 0,
           RESPONSE_SCRUBBED: 0,
+          WOULD_BLOCK: 0,
+          WOULD_REQUIRE_APPROVAL: 0,
           total: 0,
         });
       }
@@ -313,6 +317,8 @@ export function registerLogRoutes(router: Router, ctx: GatewayContext): void {
         REJECTED: 0,
         RESPONSE_BLOCKED: 0,
         RESPONSE_SCRUBBED: 0,
+        WOULD_BLOCK: 0,
+        WOULD_REQUIRE_APPROVAL: 0,
       };
 
       for (const r of rows) {

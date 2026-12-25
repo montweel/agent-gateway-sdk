@@ -8,6 +8,11 @@ export type LogStatus =
   | 'RATE_LIMITED'
   | 'RESPONSE_BLOCKED'
   | 'RESPONSE_SCRUBBED'
+  /** Monitor mode (dry run): forwarded, although a rule would have blocked / held it. */
+  | 'WOULD_BLOCK'
+  | 'WOULD_REQUIRE_APPROVAL'
+/** 'monitor' = dry run: rules are evaluated and logged, but requests are forwarded. */
+export type PolicyMode = 'enforce' | 'monitor'
 export type ApprovalStatus = 'PENDING' | 'EXECUTING' | 'APPROVED' | 'REJECTED' | 'FAILED' | 'EXPIRED'
 export type Decision = 'APPROVE' | 'REJECT' | 'RETRY'
 export type Tab = 'rules' | 'approvals' | 'logs' | 'analytics' | 'team' | 'setup' | 'settings'
@@ -55,6 +60,8 @@ export interface Rule {
   policies?: PolicyTier[]
   budget?: BudgetSpec
   dedupe?: DedupeSpec
+  /** Unset = follow the gateway-wide mode. */
+  policyMode?: PolicyMode
 }
 
 export interface BudgetSpec {
@@ -119,6 +126,9 @@ export interface ProtectionSummary {
   emergency: EmergencyState
   globalEmergency?: EmergencyState
   shadow?: { wouldBlock: number; wouldHold: number }
+  /** Amount of the requests forwarded only because of monitor mode. */
+  moneyMonitored?: number
+  policyMode?: { mode: PolicyMode; source: 'option' | 'env' | 'config' | 'default'; monitoredRules: number; enforcedRules: number }
   budgets: BudgetUsage[]
   topBlocked: { method: string; path: string; count: number }[]
   topCallers: { caller: string; blocked: number }[]
@@ -140,6 +150,8 @@ export interface LogRow {
   workspace_id?: number | null
   workspace_slug?: string | null
   shadow?: 'BLOCK' | 'APPROVAL' | null
+  /** 'monitor' when decided in monitor mode (dry run); null = enforced. */
+  policy_mode?: PolicyMode | null
   original_payload?: string | null
   modified_payload?: string | null
   row_hash?: string | null
@@ -194,6 +206,8 @@ export interface HourlyBucket {
   REJECTED: number
   RESPONSE_BLOCKED?: number
   RESPONSE_SCRUBBED?: number
+  WOULD_BLOCK?: number
+  WOULD_REQUIRE_APPROVAL?: number
   total: number
 }
 

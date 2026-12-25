@@ -7,6 +7,7 @@ const rateLimit_1 = require("./rateLimit");
 const pendingQueue_1 = require("./pendingQueue");
 const utils_1 = require("./utils");
 const operatingMode_1 = require("./operatingMode");
+const policyMode_1 = require("./policyMode");
 const guards_1 = require("./guards");
 const workspaces_1 = require("./workspaces");
 const crypto_1 = require("./crypto");
@@ -53,21 +54,27 @@ function createMcpGuard(ctx) {
             const rate = custom
                 ? ctx.limiters.checkRateLimit(req.caller.ip, custom, (0, workspaces_1.scopedRuleKey)(wsId, entry.key))
                 : ctx.limiters.checkRateLimit(req.caller.ip, config.rateLimitPerMinute);
-            if (rate.limited) {
+            const monitored = ctx.policyMode.forRule(entry?.rule) === "monitor";
+            const floor = () => (monitored ? (0, operatingMode_1.emergencyFloor)(ctx, constants_1.MCP_RULE_METHOD, "mcp", workspace) : null);
+            const limited = (who) => {
                 if (rate.firstLimited) {
                     void audit.logRefusal({
                         method: constants_1.MCP_RULE_METHOD,
                         path,
                         status: "RATE_LIMITED",
-                        caller,
-                        userAgent: caller.userAgent,
+                        caller: who,
+                        userAgent: who.userAgent,
                         detail: "mcp tools/call",
                         workspaceId: wsId,
-                        snapshot: (0, pendingQueue_1.buildSnapshot)(ctx, { kind: "mcp", body: args, query: {}, headers: {}, callerId: (0, guards_1.callerIdOf)(caller) }),
+                        snapshot: (0, pendingQueue_1.buildSnapshot)(ctx, { kind: "mcp", body: args, query: {}, headers: {}, callerId: (0, guards_1.callerIdOf)(who) }),
                     });
                 }
                 return { decision: "RATE_LIMITED", retryAfterSec: rate.retryAfterSec, reason: `Rate limit of ${custom ?? config.rateLimitPerMinute} calls per minute exceeded.` };
-            }
+            };
+            // Monitor mode goes on (unless the emergency switch is on) and logs WOULD_BLOCK below; an
+            // enforced check that refuses the caller anyway still answers "rate limited".
+            if (rate.limited && (!monitored || floor()))
+                return limited(caller);
             // Agent key (a workspace's own mws_ key also authenticates the caller for that workspace).
             if (rawKey || (config.requireAgentApiKey && !resolved.authenticatedByKey)) {
                 const info = rawKey ? await timed(ctx.agentKeys.verify(rawKey), "agent key lookup") : null;
@@ -77,6 +84,8 @@ function createMcpGuard(ctx) {
                     caller.agentKeyPrefix = rawKey.slice(0, constants_1.AGENT_KEY_PREFIX.length + 4);
                 }
                 else if (config.requireAgentApiKey && !resolved.authenticatedByKey) {
+                    if (rate.limited)
+                        return limited(caller);
                     await audit.logRefusal({ method: constants_1.MCP_RULE_METHOD, path, status: "BLOCKED", caller, userAgent: caller.userAgent, detail: "missing or invalid agent key", workspaceId: wsId });
                     return { decision: "BLOCK", reason: "A valid agent API key is required." };
                 }
@@ -86,6 +95,8 @@ function createMcpGuard(ctx) {
             // Kill-switch.
             const blocked = ctx.blocklist.match({ ip: req.caller.ip, agentKeyId: caller.agentKeyId });
             if (blocked) {
+                if (rate.limited)
+                    return limited(caller);
                 await audit.logRefusal({ method: constants_1.MCP_RULE_METHOD, path, status: "BLOCKED", caller, userAgent: caller.userAgent, detail: `caller blocked (${blocked.kind})`, workspaceId: wsId });
                 return { decision: "BLOCK", reason: "This caller has been blocked by a gateway administrator." };
             }
@@ -93,15 +104,19 @@ function createMcpGuard(ctx) {
             const rule = entry?.rule ?? { mode: "BLOCK", description: "" };
             const rawVerdict = entry ? (0, policy_1.evaluateRule)(rule, { body: args, query: {}, headers: {} }) : { mode: "BLOCK", matched: "default-deny" };
             const { decision: ruleVerdict, shadow } = (0, policy_1.splitShadow)(rawVerdict);
-            const moded = (0, operatingMode_1.applyOperatingMode)(ctx, ruleVerdict, constants_1.MCP_RULE_METHOD, "mcp", workspace);
+            const moded = rate.limited
+                ? { mode: "BLOCK", matched: `rate-limit: over ${custom ?? config.rateLimitPerMinute} calls per minute` } // monitor mode only
+                : (0, operatingMode_1.applyOperatingMode)(ctx, ruleVerdict, constants_1.MCP_RULE_METHOD, "mcp", workspace);
             const callerId = (0, guards_1.callerIdOf)(caller);
-            const guard = await ctx.guards.evaluate(entry ? (0, workspaces_1.scopedRuleKey)(wsId, entry.key) : null, entry?.rule ?? null, moded, args, callerId);
+            const guard = await ctx.guards.evaluate(entry ? (0, workspaces_1.scopedRuleKey)(wsId, entry.key) : null, entry?.rule ?? null, moded, args, callerId, monitored);
             const amount = (0, guards_1.extractAmount)(args);
             const snapshot = () => (0, pendingQueue_1.buildSnapshot)(ctx, { kind: "mcp", body: args, query: {}, headers: {}, callerId });
             try {
-                const verdict = guard.decision;
-                const why = guard.reason ? `${verdict.matched}: ${guard.reason}` : verdict.matched;
-                if (verdict.mode === "BLOCK") {
+                const outcome = (0, policyMode_1.applyMonitor)(monitored, guard.decision, floor()); // read last: a lockdown set while we waited counts
+                const { decision: verdict, would } = outcome;
+                const whyReason = outcome.note ?? guard.reason;
+                const why = whyReason ? `${verdict.matched}: ${whyReason}` : verdict.matched;
+                if (!would && verdict.mode === "BLOCK") {
                     await audit.logRefusal({ method: constants_1.MCP_RULE_METHOD, path, status: "BLOCKED", caller, userAgent: caller.userAgent, detail: `mcp ${why}`, amount, workspaceId: wsId, snapshot: snapshot() });
                     let reason;
                     if (verdict.matched === "default-deny")
@@ -116,7 +131,7 @@ function createMcpGuard(ctx) {
                         reason = `Tool "${req.toolName}" was blocked by a gateway policy.`;
                     return { decision: "BLOCK", reason };
                 }
-                if (verdict.mode === "REQUIRE_APPROVAL") {
+                if (!would && verdict.mode === "REQUIRE_APPROVAL") {
                     const queued = await (0, pendingQueue_1.queuePending)(ctx, audit, {
                         kind: "mcp",
                         method: constants_1.MCP_RULE_METHOD,
@@ -130,6 +145,7 @@ function createMcpGuard(ctx) {
                         matched: why,
                         amount,
                         workspace,
+                        policyMode: monitored ? "monitor" : null,
                         snapshot: snapshot(),
                     });
                     if (!queued.ok)
@@ -147,20 +163,24 @@ function createMcpGuard(ctx) {
                 await audit.logStrict({
                     method: constants_1.MCP_RULE_METHOD,
                     path,
-                    status: "ALLOWED",
+                    status: would?.status ?? "ALLOWED",
                     caller,
                     userAgent: caller.userAgent,
-                    detail: shadow
-                        ? `mcp shadow: would have ${shadow === "BLOCK" ? "blocked" : "held for approval"} (${ruleVerdict.matched})`
-                        : verdict.matched === "rule"
-                            ? "mcp"
-                            : `mcp ${verdict.matched}`,
+                    detail: would
+                        ? `mcp ${why}${entry ? ` [rule ${entry.key}]` : ""}`
+                        : shadow
+                            ? `mcp shadow: would have ${shadow === "BLOCK" ? "blocked" : "held for approval"} (${ruleVerdict.matched})`
+                            : verdict.matched === "rule"
+                                ? "mcp"
+                                : `mcp ${verdict.matched}`,
                     amount,
                     workspaceId: wsId,
-                    shadow,
+                    shadow: would?.shadow ?? shadow,
+                    policyMode: monitored ? "monitor" : null,
                     snapshot: snapshot(),
                 });
-                return { decision: "ALLOW", ruleKey: entry.key, workspaceId: wsId };
+                // In monitor mode an unlisted tool gets here with no matching rule.
+                return { decision: "ALLOW", ruleKey: entry?.key ?? `${constants_1.MCP_RULE_METHOD} ${path}`, workspaceId: wsId };
             }
             finally {
                 guard.release();

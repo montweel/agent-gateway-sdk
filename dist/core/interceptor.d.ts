@@ -23,6 +23,10 @@ export declare function splitCredentials(req: Request): {
  *                            -> block / queue for approval / allow
  *   8. response guard        (optional: bulk-dump and secret breaker on what comes back)
  *
+ * MONITOR MODE (policyMode.ts) changes the outcome of steps 3 and 7 only: what they would refuse or
+ * hold is forwarded and audited as WOULD_BLOCK / WOULD_REQUIRE_APPROVAL. Lockdown, approval-only
+ * mode, steps 1, 2, 4, 5, 6 and 8, and the contract below apply unchanged.
+ *
  * FAIL-CLOSED CONTRACT. A request is forwarded (next() or the upstream proxy) only after
  * every step above succeeded AND its ALLOWED audit row is durably written. Any thrown
  * error, rejected promise, SQLite error, SQLite lock wait longer than ctx.dbTimeoutMs,

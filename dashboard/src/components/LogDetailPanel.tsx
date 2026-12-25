@@ -41,6 +41,7 @@ function approvalField(d: LogDetail): { label: string; value: ReactNode } {
   const decider = d.approved_by ?? ((d.user_agent ?? '').startsWith('decided_by:') ? (d.user_agent ?? '').slice('decided_by:'.length) : null)
   if (d.status === 'APPROVED') return { label: 'Approved by', value: decider ?? 'Not recorded' }
   if (d.status === 'REJECTED') return { label: 'Rejected by', value: decider ?? 'Not recorded' }
+  if (d.status === 'WOULD_REQUIRE_APPROVAL') return { label: 'Approval status', value: <span className="text-slate-600">Skipped (monitor mode)</span> }
   const a = d.approval
   if (!a) return { label: 'Approval status', value: <span className="text-slate-500">Not required</span> }
   const revoked = a.revokedBy ? ` · revoked by ${a.revokedBy}` : ''
@@ -142,6 +143,18 @@ export function LogDetailPanel({ id }: { id: number }) {
         </Field>
       </dl>
 
+      {detail.policy_mode === 'monitor' && (
+        <p className="rounded-md border border-dashed border-orange-400 bg-orange-50 px-3 py-2 text-xs text-orange-950">
+          <strong>Policy mode: monitor (dry run).</strong>{' '}
+          {detail.status === 'WOULD_BLOCK'
+            ? 'This request was forwarded. Enforced, it would have been blocked'
+            : detail.status === 'WOULD_REQUIRE_APPROVAL'
+              ? 'This request was forwarded. Enforced, it would have waited for approval'
+              : 'This request would have been allowed in enforce mode too'}
+          {detail.detail && detail.status.startsWith('WOULD_') ? <>: <span className="break-all font-mono">{detail.detail}</span></> : '.'}
+        </p>
+      )}
+
       <div className="grid min-w-0 gap-4 lg:grid-cols-2">
         <section className="min-w-0">
           <h4 className="mb-1.5 flex items-center justify-between text-xs font-semibold uppercase tracking-wider text-slate-500">
@@ -180,7 +193,7 @@ export function LogDetailPanel({ id }: { id: number }) {
                   ? 'Empty body'
                   : detail.response_pending
                     ? 'Response still in flight'
-                    : detail.status === 'ALLOWED' || detail.status === 'APPROVED'
+                    : detail.status === 'ALLOWED' || detail.status === 'APPROVED' || detail.status.startsWith('WOULD_')
                       ? 'No response recorded (capture was off, or the row predates it)'
                       : 'Not forwarded, so there is no upstream response'
             }

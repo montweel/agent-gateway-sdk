@@ -1,6 +1,7 @@
 import type { GatewayContext } from "./context";
 import type { EmergencyState, LogStatus } from "./types";
 import type { BudgetUsage } from "./guards";
+import type { GlobalPolicyMode } from "./policyMode";
 /** What the gateway did for the shop over a time window: the numbers an owner cares about. */
 export interface ProtectionSummary {
     windowHours: number;
@@ -10,14 +11,21 @@ export interface ProtectionSummary {
     counts: Record<LogStatus, number>;
     /** Sum of request amounts that were blocked or rejected (money an agent tried to move and could not). */
     moneyProtected: number;
-    /** Sum of request amounts that went through (auto-allowed or approved). */
+    /** Sum of request amounts that went through (auto-allowed, approved, or forwarded in monitor mode). */
     moneyExecuted: number;
+    /** The part of moneyExecuted that enforced policies would have stopped (WOULD_* rows). */
+    moneyMonitored: number;
+    /** Gateway-wide mode, plus how many rules in scope set their own. */
+    policyMode: GlobalPolicyMode & {
+        monitoredRules: number;
+        enforcedRules: number;
+    };
     pending: number;
     /** Effective mode (the stricter of the global switch and the workspace's own). */
     emergency: EmergencyState;
     /** The global switch, for context when a workspace is selected. */
     globalEmergency: EmergencyState;
-    /** SHADOW_* rules: requests that were let through but would have been blocked / held. */
+    /** SHADOW_* rules and monitor mode: requests that were let through but would have been blocked / held. */
     shadow: {
         wouldBlock: number;
         wouldHold: number;

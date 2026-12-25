@@ -1,6 +1,7 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.registerSettingsRoutes = registerSettingsRoutes;
+const policyMode_1 = require("../policyMode");
 const constants_1 = require("../constants");
 const utils_1 = require("../utils");
 const policy_1 = require("../policy");
@@ -22,6 +23,10 @@ function withGuards(rule, budget, dedupe) {
     if (dedupe)
         out.dedupe = dedupe;
     return out;
+}
+/** Adds policyMode only when it was set explicitly: an unset rule must keep following the gateway-wide mode. */
+function withPolicyMode(rule, policyMode) {
+    return policyMode ? { ...rule, policyMode } : rule;
 }
 function parseHeaderName(res, value, field, example) {
     if (typeof value !== "string") {
@@ -49,6 +54,8 @@ function registerSettingsRoutes(router, ctx) {
             ...(role === "admin" ? { ssoSharedSecret: (0, secretMask_1.maskSecret)(ssoSharedSecret) } : {}),
             ssoSharedSecretConfigured: ssoSharedSecret !== "",
             ssoProxySecretConfigured: ssoSharedSecret !== "", // older dashboards read this name
+            // What applies right now (--monitor / MONT_MODE may override the "mode" stored in config.json).
+            effectiveMode: ctx.policyMode.global().mode,
             authEnabled: true,
             role,
             userRole: role,
@@ -201,7 +208,7 @@ function registerSettingsRoutes(router, ctx) {
             }
             const existing = Object.prototype.hasOwnProperty.call(current, endpoint) ? current[endpoint] : undefined;
             if (typeof value === "boolean") {
-                updates[endpoint] = withGuards(withPolicies(withRateLimit({ mode: value ? "ALLOW" : "BLOCK", description: existing?.description ?? "" }, existing?.rateLimit), existing?.policies), existing?.budget, existing?.dedupe);
+                updates[endpoint] = withPolicyMode(withGuards(withPolicies(withRateLimit({ mode: value ? "ALLOW" : "BLOCK", description: existing?.description ?? "" }, existing?.rateLimit), existing?.policies), existing?.budget, existing?.dedupe), existing?.policyMode);
             }
             else if (typeof value === "object" && value !== null && !Array.isArray(value)) {
                 const v = value;
@@ -252,10 +259,16 @@ function registerSettingsRoutes(router, ctx) {
                     }
                     dedupe = d.value;
                 }
-                updates[endpoint] = withGuards(withPolicies(withRateLimit({
+                // policyMode: omitted = keep (including "not set"), null = clear, "enforce" / "monitor" = set.
+                if (v.policyMode !== undefined && v.policyMode !== null && !(0, policyMode_1.isPolicyMode)(v.policyMode)) {
+                    (0, utils_1.sendError)(res, 400, "Bad Request", `policyMode for "${endpoint}" must be "enforce", "monitor" or null (follow the gateway-wide mode).`);
+                    return;
+                }
+                const policyMode = v.policyMode === undefined ? existing?.policyMode : (v.policyMode ?? undefined);
+                updates[endpoint] = withPolicyMode(withGuards(withPolicies(withRateLimit({
                     mode: v.mode,
                     description: typeof desc === "string" ? desc : existing?.description ?? "",
-                }, v.rateLimit === undefined ? existing?.rateLimit : v.rateLimit), policies), budget, dedupe);
+                }, v.rateLimit === undefined ? existing?.rateLimit : v.rateLimit), policies), budget, dedupe), policyMode);
             }
             else {
                 (0, utils_1.sendError)(res, 400, "Bad Request", `Value for "${endpoint}" must be true/false or { mode, description }.`);
@@ -270,6 +283,9 @@ function registerSettingsRoutes(router, ctx) {
                 .map(([k]) => `"${k}" falls back to ALLOW when no policy tier matches (for example when a field is missing). ` +
                 "Use REQUIRE_APPROVAL or BLOCK as the fallback for fail-closed behaviour.");
             for (const [k, r] of Object.entries(updates)) {
+                if (r.policyMode === "monitor") {
+                    warnings.push(`"${k}" is in MONITOR mode (dry run): its blocks, approvals, budget and rate limit are only logged, and matching requests are forwarded.`);
+                }
                 const shadowTiers = (r.policies ?? []).some((t) => t.mode === "SHADOW_BLOCK" || t.mode === "SHADOW_APPROVAL");
                 if (r.mode === "SHADOW_BLOCK" || r.mode === "SHADOW_APPROVAL" || shadowTiers) {
                     warnings.push(`"${k}" uses a SHADOW mode: matching requests are let through and only logged as "would have been blocked / held". Switch to BLOCK or REQUIRE_APPROVAL to enforce it.`);

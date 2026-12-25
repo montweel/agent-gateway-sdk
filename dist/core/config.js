@@ -6,6 +6,7 @@ const constants_1 = require("./constants");
 const crypto_1 = require("./crypto");
 const fileCache_1 = require("./fileCache");
 const utils_1 = require("./utils");
+const policyMode_1 = require("./policyMode");
 const complianceTemplates_1 = require("./complianceTemplates");
 function cleanHeaderName(value, fallback) {
     if (typeof value !== "string")
@@ -56,6 +57,10 @@ function createConfigStore(configPath, options) {
             if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
                 return { raw: {}, parseError: true };
             }
+            const mode = parsed.mode;
+            if (mode !== undefined && !(0, policyMode_1.isPolicyMode)(mode)) {
+                console.error('config.json "mode" must be "enforce" or "monitor"; it is ignored.');
+            }
             return { raw: parsed, parseError: false };
         }
         catch (err) {
@@ -92,6 +97,7 @@ function createConfigStore(configPath, options) {
             }
         }
         return {
+            ...((0, policyMode_1.isPolicyMode)(raw.mode) ? { mode: raw.mode } : {}),
             targetUrl: typeof raw.targetUrl === "string" ? raw.targetUrl.trim().replace(/\/+$/, "") : "",
             rateLimitPerMinute: typeof raw.rateLimitPerMinute === "number" &&
                 Number.isInteger(raw.rateLimitPerMinute) &&

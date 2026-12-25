@@ -1,3 +1,4 @@
+import { INBOUND_FINDING_SQL } from "./wireDlp";
 import type { GatewayContext } from "./context";
 import { workspaceFilter } from "./protection";
 
@@ -65,7 +66,7 @@ export async function buildDigest(ctx: GatewayContext, workspaceId: number | nul
               CASE WHEN request_snapshot IS NOT NULL AND json_valid(request_snapshot) THEN json_extract(request_snapshot, '$.body.amount') END AS snap_amount,
               CASE WHEN request_snapshot IS NOT NULL AND json_valid(request_snapshot) THEN json_extract(request_snapshot, '$.body.price') END AS snap_price
        FROM agent_logs
-       WHERE timestamp >= ?${wf.sql}
+       WHERE timestamp >= ? AND NOT (status IN ('WOULD_BLOCK', 'WOULD_REDACT') AND ${INBOUND_FINDING_SQL})${wf.sql}
      ),
      v AS (
        SELECT status,
@@ -79,7 +80,7 @@ export async function buildDigest(ctx: GatewayContext, workspaceId: number | nul
        FROM w
      )
      SELECT
-       SUM(CASE WHEN status IN ('ALLOWED', 'BLOCKED', 'QUEUED', 'RATE_LIMITED', 'WOULD_BLOCK', 'WOULD_REQUIRE_APPROVAL') AND NOT is_decision THEN 1 ELSE 0 END) AS total,
+       SUM(CASE WHEN status IN ('ALLOWED', 'BLOCKED', 'QUEUED', 'RATE_LIMITED', 'WOULD_BLOCK', 'WOULD_REQUIRE_APPROVAL', 'WOULD_REDACT') AND NOT is_decision THEN 1 ELSE 0 END) AS total,
        SUM(CASE WHEN status IN ('WOULD_BLOCK', 'WOULD_REQUIRE_APPROVAL') THEN 1 ELSE 0 END) AS monitored,
        SUM(CASE WHEN status = 'BLOCKED' AND NOT is_decision THEN 1 ELSE 0 END) AS blocked,
        SUM(CASE WHEN status = 'RATE_LIMITED' THEN 1 ELSE 0 END) AS rate_limited,

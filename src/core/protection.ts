@@ -5,6 +5,7 @@ import type { BudgetUsage } from "./guards";
 import { DEFAULT_WORKSPACE_ID } from "./constants";
 import { rulesWithMode } from "./policyMode";
 import type { GlobalPolicyMode } from "./policyMode";
+import { INBOUND_FINDING_SQL } from "./wireDlp";
 
 /** What the gateway did for the shop over a time window: the numbers an owner cares about. */
 export interface ProtectionSummary {
@@ -13,6 +14,8 @@ export interface ProtectionSummary {
   /** null = every workspace. */
   workspaceId: number | null;
   counts: Record<LogStatus, number>;
+  /** WOULD_* rows that report a finding in a response. Their requests have rows of their own. */
+  monitoredResponses: number;
   /** Sum of request amounts that were blocked or rejected (money an agent tried to move and could not). */
   moneyProtected: number;
   /** Sum of request amounts that went through (auto-allowed, approved, or forwarded in monitor mode). */
@@ -50,7 +53,7 @@ export async function buildSummary(ctx: GatewayContext, hours: number, workspace
 
   const money = await ctx.db.get<{ protected: number | null; executed: number | null; monitored: number | null }>(
     `SELECT SUM(CASE WHEN status IN ('BLOCKED', 'REJECTED') THEN amount END) AS protected,
-            SUM(CASE WHEN status IN ('ALLOWED', 'APPROVED', 'WOULD_BLOCK', 'WOULD_REQUIRE_APPROVAL') THEN amount END) AS executed,
+            SUM(CASE WHEN status IN ('ALLOWED', 'APPROVED', 'WOULD_BLOCK', 'WOULD_REQUIRE_APPROVAL', 'WOULD_REDACT') THEN amount END) AS executed,
             SUM(CASE WHEN status IN ('WOULD_BLOCK', 'WOULD_REQUIRE_APPROVAL') THEN amount END) AS monitored
      FROM agent_logs WHERE timestamp >= ? AND amount IS NOT NULL${wf.sql}`,
     [since, ...wf.params]
@@ -58,6 +61,10 @@ export async function buildSummary(ctx: GatewayContext, hours: number, workspace
   const shadow = await ctx.db.get<{ block: number | null; hold: number | null }>(
     `SELECT SUM(CASE WHEN shadow = 'BLOCK' THEN 1 ELSE 0 END) AS block, SUM(CASE WHEN shadow = 'APPROVAL' THEN 1 ELSE 0 END) AS hold
      FROM agent_logs WHERE timestamp >= ? AND shadow IS NOT NULL AND status != 'TOOL_EVENT'${wf.sql}`,
+    [since, ...wf.params]
+  );
+  const responses = await ctx.db.get<{ n: number }>(
+    `SELECT COUNT(*) AS n FROM agent_logs WHERE timestamp >= ? AND status IN ('WOULD_BLOCK', 'WOULD_REDACT') AND ${INBOUND_FINDING_SQL}${wf.sql}`,
     [since, ...wf.params]
   );
   const pf = workspaceFilter(workspaceId);
@@ -88,6 +95,7 @@ export async function buildSummary(ctx: GatewayContext, hours: number, workspace
     since,
     workspaceId,
     counts,
+    monitoredResponses: responses?.n ?? 0,
     moneyProtected: round(money?.protected),
     moneyExecuted: round(money?.executed),
     moneyMonitored: round(money?.monitored),
@@ -122,8 +130,9 @@ export function summaryLines(s: ProtectionSummary): string[] {
   if (c.WOULD_BLOCK + c.WOULD_REQUIRE_APPROVAL > 0) {
     lines.push(`Monitor mode forwarded: ${c.WOULD_BLOCK} would have been blocked · ${c.WOULD_REQUIRE_APPROVAL} would have been held · amount: ${fmt(s.moneyMonitored)}`);
   }
+  if (c.WOULD_REDACT > 0) lines.push(`Redaction (dry run): sensitive data went through unmasked ${c.WOULD_REDACT} time(s)`);
   if (c.RESPONSE_BLOCKED + c.RESPONSE_SCRUBBED > 0) {
-    lines.push(`Response guard: ${c.RESPONSE_BLOCKED} responses withheld · ${c.RESPONSE_SCRUBBED} scrubbed`);
+    lines.push(`Response guard and redaction: ${c.RESPONSE_BLOCKED} responses withheld · ${c.RESPONSE_SCRUBBED} scrubbed`);
   }
   // The shadow counters include monitor mode, which has its own line above.
   const shadowBlock = s.shadow.wouldBlock - c.WOULD_BLOCK;

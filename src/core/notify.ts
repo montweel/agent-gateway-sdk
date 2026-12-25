@@ -437,6 +437,7 @@ export function createNotifier(
       query: redactor.json(raw.query) as Record<string, unknown>,
       callerUa: raw.callerUa ? redactor.text(raw.callerUa) : null,
       agentReason: raw.agentReason ? redactor.text(raw.agentReason) : null,
+      matchedPolicy: raw.matchedPolicy ? redactor.text(raw.matchedPolicy) : raw.matchedPolicy,
     };
     const l = links(settings, secret, n);
     const { slack, telegram, webhook } = settings.notifications;

@@ -493,8 +493,8 @@ describe("Audit trail", () => {
     assert.deepEqual(await ids("unknown=1"), [6]);
 
     const csv = await (await fetch(`${h.base}/api/agent-admin/logs/export.csv?status=WOULD_BLOCK`, { headers: { "x-admin-token": "v12-suite-admin-token-0123456789abcdef" } })).text();
-    assert.match(csv.split("\n")[0], /,policy_mode,tool_schema_hash$/);
-    assert.match(csv.split("\n")[1], /,monitor,$/);
+    assert.match(csv.split("\n")[0], /,policy_mode,tool_schema_hash,redaction$/);
+    assert.match(csv.split("\n")[1], /,monitor,,$/);
 
     const digest = (await h.admin("GET", "/audit/digest")).data;
     assert.deepEqual([digest.totalRequests, digest.blocked, digest.monitored, digest.moneyPrevented], [6, 2, 3, 0]);

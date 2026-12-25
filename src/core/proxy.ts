@@ -67,17 +67,24 @@ export async function readCapped(upstream: FetchResponse, max: number = MAX_UPST
 
 export type InspectOutcome =
   | { action: "pass" }
-  | { action: "modified"; body: Buffer }
-  | { action: "block"; message: string; violations: unknown[] };
+  | { action: "modified"; body: Buffer; headers?: HeaderEdits }
+  | { action: "block"; message: string; violations: unknown[]; headers?: HeaderEdits };
+
+export type ResponseHeaders = Record<string, string | string[]>;
+/** Header values to set; null removes the header. */
+export type HeaderEdits = Record<string, string | string[] | null>;
+/** Sees a complete response before the agent does, and may replace it or withhold it. */
+export type ResponseInspector = (r: { status: number; headers: ResponseHeaders; body: Buffer }) => Promise<InspectOutcome>;
 
 export interface ProxyOptions {
   /** Path + query sent upstream. Default: req.originalUrl (workspace path prefixes are already stripped here). */
   forwardUrl?: string;
-  /**
-   * Outbound response guard: sees the complete, decompressed upstream body before the agent
-   * does, and may replace it or withhold it (502 Response Policy Violation).
-   */
-  inspectResponse?: (status: number, contentType: string | null, body: Buffer) => Promise<InspectOutcome>;
+  /** Response guard and in-flight redaction. The body it gets is decompressed. Withheld = 502 Response Policy Violation. */
+  inspectResponse?: ResponseInspector;
+  /** Body to send instead of the parsed JSON body (a form or text body, see httpRedaction.ts). */
+  body?: Buffer;
+  /** Applied to everything this module prints. */
+  mask?: (text: string) => string;
 }
 
 /**
@@ -99,6 +106,7 @@ export async function proxyToTarget(
   options: ProxyOptions = {}
 ): Promise<void> {
   const url = targetUrl + (options.forwardUrl ?? req.originalUrl);
+  const mask = options.mask ?? ((s: string): string => s);
 
   // Identity headers (the standard ones plus whatever this install configured for
   // SSO) and gateway credentials are removed, so the upstream never sees a value
@@ -119,7 +127,7 @@ export async function proxyToTarget(
   const hops = Number.parseInt(req.get(HOPS_HEADER) ?? "0", 10);
   headers.set(HOPS_HEADER, String((Number.isFinite(hops) && hops > 0 ? hops : 0) + 1));
 
-  const body = extractBody(req);
+  const body = options.body ?? extractBody(req);
 
   // Abort the upstream call if the agent goes away mid-request.
   const clientAbort = new AbortController();
@@ -139,7 +147,7 @@ export async function proxyToTarget(
     const upstream = await fetch(url, {
       method: req.method,
       headers,
-      body: body ?? undefined,
+      body: typeof body === "string" || body === null ? (body ?? undefined) : new Uint8Array(body),
       redirect: "manual",
       signal: AbortSignal.any([AbortSignal.timeout(UPSTREAM_TIMEOUT_MS), clientAbort.signal]),
     });
@@ -147,39 +155,40 @@ export async function proxyToTarget(
     // Read (and size-check) the whole body before committing to a status, so an
     // oversized or broken response can still become a clean 502/504.
     let payload = await readCapped(upstream);
-    let guarded: "scrubbed" | null = null;
+    const out: ResponseHeaders = {};
+    upstream.headers.forEach((value: string, key: string) => {
+      const k = key.toLowerCase();
+      if (!SKIP_RESPONSE_HEADERS.has(k)) out[k] = value;
+    });
+    const withCookies = upstream.headers as Headers & { getSetCookie?: () => string[] };
+    const cookies = withCookies.getSetCookie?.() ?? [];
+    if (cookies.length > 0) out["set-cookie"] = cookies;
+
     if (options.inspectResponse) {
-      const verdict = await options.inspectResponse(upstream.status, upstream.headers.get("content-type"), payload);
+      const verdict = await options.inspectResponse({ status: upstream.status, headers: { ...out }, body: payload });
       if (verdict.action === "block") {
         if (clientGone()) return;
-        res.setHeader("x-mont-response-guard", "blocked");
+        for (const [k, v] of Object.entries(verdict.headers ?? {})) if (v !== null) res.setHeader(k, v);
         sendError(res, 502, "Response Policy Violation", verdict.message, { violations: verdict.violations });
         return;
       }
       if (verdict.action === "modified") {
         payload = verdict.body;
-        guarded = "scrubbed";
+        for (const [k, v] of Object.entries(verdict.headers ?? {})) {
+          if (v === null) delete out[k];
+          else out[k] = v;
+        }
       }
     }
 
     if (clientGone()) return;
     res.status(upstream.status);
-    upstream.headers.forEach((value: string, key: string) => {
-      const k = key.toLowerCase();
-      if (SKIP_RESPONSE_HEADERS.has(k)) return;
-      // A changed body invalidates validators computed over the original bytes.
-      if (guarded && (k === "etag" || k === "content-md5" || k === "digest")) return;
-      res.setHeader(key, value);
-    });
-    if (guarded) res.setHeader("x-mont-response-guard", guarded);
-    const withCookies = upstream.headers as Headers & { getSetCookie?: () => string[] };
-    const cookies = withCookies.getSetCookie?.() ?? [];
-    if (cookies.length > 0) res.setHeader("set-cookie", cookies);
+    for (const [k, v] of Object.entries(out)) res.setHeader(k, v);
 
     res.send(payload);
   } catch (err) {
     if (clientAbort.signal.aborted) {
-      console.error("Proxy aborted: the client disconnected mid-request:", url);
+      console.error("Proxy aborted: the client disconnected mid-request:", mask(url));
       if (!res.headersSent) res.destroy();
       return;
     }
@@ -188,12 +197,14 @@ export async function proxyToTarget(
       return;
     }
     if (isTimeoutError(err)) {
-      console.error("Proxy timeout:", url);
+      console.error("Proxy timeout:", mask(url));
       sendError(res, 504, "Gateway Timeout", "The target server did not respond in time.");
     } else if (err instanceof UpstreamTooLargeError) {
       sendError(res, 502, "Bad Gateway", err.message);
     } else {
-      console.error("Proxy error:", err);
+      // Never the error object: "Failed to parse URL from ..." quotes the URL with its query.
+      const e = err as { message?: unknown; cause?: { code?: unknown; message?: unknown } };
+      console.error("Proxy error:", mask([e.message, e.cause?.code, e.cause?.message].filter(Boolean).map(String).join(": ")));
       sendError(res, 502, "Bad Gateway", "Could not reach the target server, or it failed mid-response.");
     }
   } finally {

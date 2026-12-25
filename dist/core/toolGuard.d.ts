@@ -41,11 +41,14 @@ export interface ToolsListRequest {
     };
     workspace?: string | null;
 }
-export type GuardResult = {
+export type GuardResult = 
+/** `redactedArguments`: in-flight redaction masked something. Send these arguments, not the original ones. */
+{
     decision: "ALLOW";
     ruleKey: string;
     workspaceId: number;
     toolSchemaHash: string | null;
+    redactedArguments?: Record<string, unknown>;
 } | {
     decision: "BLOCK";
     reason: string;
@@ -60,6 +63,7 @@ export type GuardResult = {
     workspaceId: number;
     toolSchemaHash: string | null;
     monitored: boolean;
+    redactedArguments?: Record<string, unknown>;
 };
 /** The held call's tool as it was when check() answered PENDING, for a last pin check before it runs. */
 export interface HeldTool {
@@ -71,6 +75,14 @@ export interface HeldTool {
 /** The approver's edited tool arguments ("Edit & Approve"). */
 export interface ExecuteOverride {
     arguments: unknown;
+}
+/** Where a message from the MCP server belongs. */
+export interface InboundInfo {
+    toolName: string | null;
+    workspaceId?: number;
+    callerIp: string;
+    userAgent: string;
+    toolSchemaHash?: string | null;
 }
 /** Outbound guard verdict for a tool result. */
 export interface ResultInspection {
@@ -131,6 +143,11 @@ export interface McpGuard {
         userAgent: string;
         toolSchemaHash?: string | null;
     }, result: unknown): ResultInspection;
+    /**
+     * In-flight redaction only, for what inspectResult does not cover: JSON-RPC errors, bodies that are
+     * not JSON-RPC, and results of calls this transport does not know (toolName null). Synchronous.
+     */
+    redactInbound(info: InboundInfo, payload: unknown): ResultInspection;
     /**
      * Tool pinning and poisoning detection for one tools/list result (or page), BEFORE the client sees
      * it. Resolves with the result to forward; rejects when it could not be checked (do not forward it).

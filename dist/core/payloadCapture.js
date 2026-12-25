@@ -27,17 +27,18 @@ const redactor_1 = require("./redactor");
 /** Raw bytes buffered for redaction. Larger bodies are not stored (only their size). */
 const MAX_RAW_CAPTURE_BYTES = 1024 * 1024;
 /** Sanitised end-user value: trimmed, control characters removed, secrets masked, capped. */
-function cleanEndUser(raw) {
+function cleanEndUser(raw, mask = (s) => s) {
     if (typeof raw !== "string")
         return null;
     const clean = raw.replace(/[\u0000-\u001f\u007f]/g, "").trim();
     if (!clean)
         return null;
-    return (0, redactor_1.scrubSecrets)(clean.slice(0, constants_1.MAX_END_USER_LENGTH)).text;
+    // Masked before it is cut: half a secret would no longer be recognised.
+    return (0, redactor_1.scrubSecrets)(mask(clean)).text.slice(0, constants_1.MAX_END_USER_LENGTH);
 }
 /** Who the agent acts for, and whether the trusted identity proxy vouched for it. */
-function endUserOf(get, cfg) {
-    const endUser = cleanEndUser(get(cfg.ssoUserHeader));
+function endUserOf(get, cfg, mask) {
+    const endUser = cleanEndUser(get(cfg.ssoUserHeader), mask);
     if (endUser === null)
         return { endUser: null, verified: false };
     const secret = cfg.ssoSharedSecret;

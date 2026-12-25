@@ -4,6 +4,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.simulateHistory = simulateHistory;
+const wireDlp_1 = require("./wireDlp");
 const crypto_1 = __importDefault(require("crypto"));
 const policy_1 = require("./policy");
 const rules_1 = require("./rules");
@@ -16,6 +17,7 @@ const HISTORICAL = {
     // Monitor mode: these requests ran.
     WOULD_BLOCK: "ALLOW",
     WOULD_REQUIRE_APPROVAL: "ALLOW",
+    WOULD_REDACT: "ALLOW",
 };
 const zero = () => ({ ALLOW: 0, BLOCK: 0, REQUIRE_APPROVAL: 0, RATE_LIMITED: 0 });
 async function simulateHistory(ctx, opts) {
@@ -24,7 +26,7 @@ async function simulateHistory(ctx, opts) {
     const wf = (0, protection_1.workspaceFilter)(opts.workspaceId);
     // The entry rows of the rule pipeline (decisions are separate APPROVED / REJECTED rows).
     const rows = (await ctx.db.all(`SELECT id, timestamp, method, path, status, amount, request_snapshot, workspace_id FROM agent_logs
-       WHERE status IN ('ALLOWED', 'BLOCKED', 'QUEUED', 'RATE_LIMITED', 'WOULD_BLOCK', 'WOULD_REQUIRE_APPROVAL')${wf.sql}
+       WHERE status IN ('ALLOWED', 'BLOCKED', 'QUEUED', 'RATE_LIMITED', 'WOULD_BLOCK', 'WOULD_REQUIRE_APPROVAL', 'WOULD_REDACT') AND NOT ${wireDlp_1.INBOUND_FINDING_SQL}${wf.sql}
        ORDER BY id DESC LIMIT ?`, [...wf.params, limit])).reverse();
     // One ruleset per workspace (or the candidate), compiled once.
     const wsId = opts.workspaceId;

@@ -12,6 +12,8 @@ const guards_1 = require("./guards");
 const workspaces_1 = require("./workspaces");
 const crypto_1 = require("./crypto");
 const responseGuard_1 = require("./responseGuard");
+const wireDlp_1 = require("./wireDlp");
+const httpRedaction_1 = require("./httpRedaction");
 // Letters, digits, "_", "-", "." (no "..", no "/"), 1-128 chars: what MCP servers use in practice.
 const TOOL_NAME = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/;
 function createMcpGuard(ctx) {
@@ -143,13 +145,27 @@ function createMcpGuard(ctx) {
                         reason = `Tool "${req.toolName}" was blocked by a gateway policy.`;
                     return { decision: "BLOCK", reason };
                 }
+                // In-flight redaction: rules, budgets and quarantine decided on the original arguments.
+                const dlp = ctx.dlp.forRule(entry?.rule);
+                const scan = dlp?.outbound ? (0, wireDlp_1.attempt)(() => dlp.scanner.json(args, "$")) : null;
+                const found = dlp && scan ? (0, wireDlp_1.judge)(dlp, "outbound", scan.value?.findings ?? [], scan.problem) : null;
+                if (found?.act === "block") {
+                    await audit.logRefusal({ method: constants_1.MCP_RULE_METHOD, path, status: "BLOCKED", caller, userAgent: caller.userAgent, detail: `mcp ${found.detail}`, amount, workspaceId: wsId, snapshot: snapshot(), toolSchemaHash: pin.hash, redaction: found.record });
+                    return {
+                        decision: "BLOCK",
+                        reason: found.findings.length > 0
+                            ? `The arguments contain sensitive data (${(0, wireDlp_1.describeWireFindings)(found.findings)}). Remove it and call the tool again.`
+                            : "The arguments could not be scanned for sensitive data.",
+                    };
+                }
+                const redactedArguments = found?.act === "redact" && scan?.value?.changed ? scan.value.value : undefined;
                 if (!would && verdict.mode === "REQUIRE_APPROVAL") {
                     const queued = await (0, pendingQueue_1.queuePending)(ctx, audit, {
                         kind: "mcp",
                         method: constants_1.MCP_RULE_METHOD,
                         originalPath: path,
                         cleanPath: path,
-                        originalBody: JSON.stringify(args),
+                        originalBody: JSON.stringify(redactedArguments ?? args),
                         query: {},
                         headers: { "user-agent": req.caller.userAgent },
                         caller,
@@ -161,6 +177,8 @@ function createMcpGuard(ctx) {
                         snapshot: snapshot(),
                         mcpServerId: req.serverId ?? null,
                         toolSchemaHash: pin.hash,
+                        redaction: found?.record,
+                        redactionDetail: found?.detail,
                     });
                     if (!queued.ok)
                         return { decision: "BLOCK", reason: queued.message };
@@ -171,33 +189,35 @@ function createMcpGuard(ctx) {
                         await (0, pendingQueue_1.discardPending)(ctx, queued.id, "Discarded: the duplicate-protection record could not be written.").catch(() => undefined);
                         throw err;
                     }
-                    return { decision: "PENDING", actionId: queued.id, expiresAt: queued.expiresAt, workspaceId: wsId, toolSchemaHash: pin.hash, monitored };
+                    return { decision: "PENDING", actionId: queued.id, expiresAt: queued.expiresAt, workspaceId: wsId, toolSchemaHash: pin.hash, monitored, ...(redactedArguments ? { redactedArguments } : {}) };
                 }
                 await guard.commit(null);
+                const note = found?.detail ? `; ${found.detail}` : "";
                 await audit.logStrict({
                     method: constants_1.MCP_RULE_METHOD,
                     path,
-                    status: would?.status ?? "ALLOWED",
+                    status: would?.status ?? found?.status ?? "ALLOWED",
                     caller,
                     userAgent: caller.userAgent,
+                    redaction: found?.record,
                     detail: would
                         ? `mcp ${why}${entry ? ` [rule ${entry.key}]` : ""}`
                         : pin.shadow
-                            ? `mcp shadow: would have blocked (tool-poisoning): ${pin.shadow.reason}`
+                            ? `mcp shadow: would have blocked (tool-poisoning): ${pin.shadow.reason}${note}`
                             : shadow
-                                ? `mcp shadow: would have ${shadow === "BLOCK" ? "blocked" : "held for approval"} (${ruleVerdict.matched})`
+                                ? `mcp shadow: would have ${shadow === "BLOCK" ? "blocked" : "held for approval"} (${ruleVerdict.matched})${note}`
                                 : verdict.matched === "rule"
-                                    ? "mcp"
-                                    : `mcp ${verdict.matched}`,
+                                    ? `mcp${note}`
+                                    : `mcp ${verdict.matched}${note}`,
                     amount,
                     workspaceId: wsId,
-                    shadow: would?.shadow ?? (pin.shadow ? "BLOCK" : shadow),
+                    shadow: would?.shadow ?? (pin.shadow || found?.status === "WOULD_BLOCK" ? "BLOCK" : shadow),
                     policyMode: monitored ? "monitor" : null,
                     snapshot: snapshot(),
                     toolSchemaHash: pin.hash,
                 });
                 // In monitor mode an unlisted tool gets here with no matching rule.
-                return { decision: "ALLOW", ruleKey: entry?.key ?? `${constants_1.MCP_RULE_METHOD} ${path}`, workspaceId: wsId, toolSchemaHash: pin.hash };
+                return { decision: "ALLOW", ruleKey: entry?.key ?? `${constants_1.MCP_RULE_METHOD} ${path}`, workspaceId: wsId, toolSchemaHash: pin.hash, ...(redactedArguments ? { redactedArguments } : {}) };
             }
             finally {
                 guard.release();
@@ -392,7 +412,45 @@ function createMcpGuard(ctx) {
         }, result.tools);
         return { ...result, tools };
     }
+    function redactInbound(info, payload) {
+        try {
+            const wsId = info.workspaceId ?? constants_1.DEFAULT_WORKSPACE_ID;
+            const path = `${constants_1.MCP_TOOL_PATH_PREFIX}${info.toolName ?? "(unknown)"}`;
+            const rule = info.toolName === null ? undefined : ctx.workspaces.lookupEntry(wsId, constants_1.MCP_RULE_METHOD, path)?.rule;
+            const dlp = ctx.dlp.forRule(rule);
+            if (!dlp?.inbound)
+                return { action: "pass", result: payload, message: null };
+            const scan = (0, wireDlp_1.attempt)(() => dlp.scanner.json(payload, "$", { mcp: true }));
+            const verdict = (0, wireDlp_1.judge)(dlp, "inbound", scan.value?.findings ?? [], scan.problem);
+            if (verdict.act === "pass")
+                return { action: "pass", result: payload, message: null };
+            void (0, httpRedaction_1.logInbound)(audit, {
+                method: constants_1.MCP_RULE_METHOD,
+                path,
+                caller: { ip: (0, rateLimit_1.bucketIp)(info.callerIp), userAgent: info.userAgent, agentKeyName: null, agentKeyId: null, agentKeyPrefix: null },
+                userAgent: info.userAgent,
+                workspaceId: wsId,
+                policyMode: ctx.policyMode.forRule(rule) === "monitor" ? "monitor" : null,
+                toolSchemaHash: info.toolSchemaHash ?? null,
+            }, verdict);
+            if (verdict.act === "block")
+                return { action: "block", result: payload, message: (0, httpRedaction_1.withheldMessage)(verdict) };
+            return verdict.act === "redact" && scan.value?.changed ? { action: "modified", result: scan.value.value, message: null } : { action: "pass", result: payload, message: null };
+        }
+        catch (err) {
+            console.error("[agent-gateway] FAIL-CLOSED (mcp redaction):", err instanceof Error ? err.name : "error");
+            return { action: "block", result: payload, message: "Response Policy Violation: the tool result could not be inspected, so it was withheld." };
+        }
+    }
+    /** The response guard, then in-flight redaction. */
     function inspectResult(info, result) {
+        const first = guardResult(info, result);
+        if (first.action === "block")
+            return first;
+        const second = redactInbound(info, first.result);
+        return second.action === "pass" ? first : second;
+    }
+    function guardResult(info, result) {
         const settings = ctx.settings.peek().responseGuard;
         try {
             const v = (0, responseGuard_1.inspectMcpResult)(result, settings);
@@ -419,5 +477,5 @@ function createMcpGuard(ctx) {
             return { action: "block", result, message: "Response Policy Violation: the tool result could not be inspected, so it was withheld." };
         }
     }
-    return { check, awaitDecision, inspectResult, inspectToolsList, ruleKeyFor: (name) => `${constants_1.MCP_RULE_METHOD} ${constants_1.MCP_TOOL_PATH_PREFIX}${name}` };
+    return { check, awaitDecision, inspectResult, redactInbound, inspectToolsList, ruleKeyFor: (name) => `${constants_1.MCP_RULE_METHOD} ${constants_1.MCP_TOOL_PATH_PREFIX}${name}` };
 }

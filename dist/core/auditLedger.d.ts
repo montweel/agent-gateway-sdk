@@ -29,6 +29,9 @@ import type { Db } from "./db";
  * before v2.3) hash exactly as before. The same warning applies: every process sharing the database
  * must know the column, or it seals such rows with a hash that does not verify.
  *
+ * In-flight redaction (v2.3): a row with findings gets ["redaction", "<the column's JSON>"], under the
+ * same rules: rows without findings hash as before, and older processes must not share the database.
+ *
  * Response capture: an ALLOWED row is written BEFORE the request is forwarded (fail-closed), so its
  * response arrives later. Such a row is written with response_pending = 1; the sealer stops at it
  * (rows are always sealed in id order) until the response lands or RESPONSE_CAPTURE_GRACE_MS
@@ -72,12 +75,13 @@ export interface LedgerRow {
     response_payload: string | null;
     policy_mode: string | null;
     tool_schema_hash: string | null;
+    redaction: string | null;
     /** Not hashed: 1 while the row waits for its response (see the header comment). */
     response_pending: number | null;
     prev_hash: string | null;
     row_hash: string | null;
 }
-type Attribution = "end_user" | "end_user_verified" | "approved_by" | "response_payload" | "policy_mode" | "tool_schema_hash";
+type Attribution = "end_user" | "end_user_verified" | "approved_by" | "response_payload" | "policy_mode" | "tool_schema_hash" | "redaction";
 type HashInput = Omit<LedgerRow, "prev_hash" | "row_hash" | "response_pending" | Attribution> & Partial<Pick<LedgerRow, Attribution>>;
 export declare function computeRowHash(prevHash: string, r: HashInput): string;
 export interface ChainPoint {

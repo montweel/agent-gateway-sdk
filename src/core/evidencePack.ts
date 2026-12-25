@@ -9,6 +9,7 @@ import { effectiveMode } from "./operatingMode";
 import { workspaceFilter } from "./protection";
 import { findComplianceTemplate } from "./complianceTemplates";
 import { scrubSecrets } from "./redactor";
+import { isInboundFinding } from "./wireDlp";
 
 /**
  * Auditor Evidence Pack: everything an auditor needs about a slice of the audit ledger, in one file.
@@ -54,6 +55,7 @@ interface PackRow {
   shadow: string | null;
   policy_mode: string | null;
   tool_schema_hash: string | null;
+  redaction: string | null;
   end_user: string | null;
   end_user_verified: number | null;
   approved_by: string | null;
@@ -90,6 +92,8 @@ export interface EvidenceLog {
   policyMode: "enforce" | "monitor";
   /** MCP: SHA-256 of the tool definition that was active when the call was decided. */
   toolSchemaHash: string | null;
+  /** In-flight redaction: direction, detector names, JSON paths and counts. Never a value. */
+  redaction: unknown;
   request: unknown;
   response: unknown;
   approverEdit: { original: unknown; modified: unknown } | null;
@@ -163,12 +167,14 @@ function emptyCounts(): Counts {
 
 function tally(c: Counts, r: PackRow): void {
   if (r.status === "TOOL_EVENT") return; // a tool definition was pinned or reviewed: not a request
+  if (r.status.startsWith("WOULD_") && isInboundFinding(r.redaction)) return; // a second row for a request already counted
   // Human decision rows record what happened to a request already counted when it was queued.
   if (!isDecisionRow(r)) c.total++;
   switch (r.status) {
     case "ALLOWED":
     case "WOULD_BLOCK": // monitor mode: forwarded
     case "WOULD_REQUIRE_APPROVAL":
+    case "WOULD_REDACT":
       c.allowed++;
       break;
     case "BLOCKED":
@@ -222,7 +228,7 @@ function summarize(rows: PackRow[]): EvidenceSummary {
   return {
     ...totals,
     auditRows: rows.length,
-    forwardedInMonitorMode: (byStatus.WOULD_BLOCK ?? 0) + (byStatus.WOULD_REQUIRE_APPROVAL ?? 0),
+    forwardedInMonitorMode: rows.filter((r) => (r.status === "WOULD_BLOCK" || r.status === "WOULD_REQUIRE_APPROVAL") && !isInboundFinding(r.redaction)).length,
     byStatus,
     perAgent: [...agents.entries()].map(([agent, c]) => ({ agent, ...c })).sort((x, y) => y.total - x.total || x.agent.localeCompare(y.agent)),
     endUsers: {
@@ -264,6 +270,7 @@ function toLog(ctx: GatewayContext, r: PackRow): EvidenceLog {
     shadow: r.shadow,
     policyMode: r.policy_mode === "monitor" ? "monitor" : "enforce",
     toolSchemaHash: r.tool_schema_hash,
+    redaction: parseMaybe(r.redaction),
     request,
     response: parseMaybe(r.response_payload),
     approverEdit: r.original_payload || r.modified_payload ? { original: parseMaybe(r.original_payload), modified: parseMaybe(r.modified_payload) } : null,
@@ -311,6 +318,7 @@ function buildPolicySnapshot(ctx: GatewayContext, scoped: Workspace | null): Rec
     })),
     audit: config.audit,
     mcpSecurity: config.mcpSecurity,
+    redaction: config.redaction,
     privacy: settings.privacy,
     responseGuard: settings.responseGuard,
     access: {
@@ -358,7 +366,7 @@ export async function buildEvidenceBundle(ctx: GatewayContext, scoped: Workspace
   const verification = await ctx.ledger.verify();
 
   const wf = workspaceFilter(scoped?.id ?? null);
-  let sql = `SELECT id, timestamp, workspace_id, method, path, status, agent_key, caller_ip, user_agent, action_id, detail, amount, shadow, policy_mode, tool_schema_hash,
+  let sql = `SELECT id, timestamp, workspace_id, method, path, status, agent_key, caller_ip, user_agent, action_id, detail, amount, shadow, policy_mode, tool_schema_hash, redaction,
                     end_user, end_user_verified, approved_by, request_snapshot, response_payload, original_payload, modified_payload, prev_hash, row_hash
              FROM agent_logs WHERE 1=1${wf.sql}`;
   const params: unknown[] = [...wf.params];
@@ -485,6 +493,7 @@ export function bundleToMarkdown(bundle: EvidenceBundle): string {
     audit: { capturePayloads: boolean; redactKeys: string[] };
     privacy: { redactEmails: boolean; redactPhones: boolean };
     responseGuard: { enabled: boolean };
+    redaction: { enabled: boolean; action: string; directions: { outbound: boolean; inbound: boolean } };
     access: { requireAgentApiKey: boolean; rateLimitPerMinute: number; ssoTrustProxyHeader: boolean };
     omitted: string[];
   };
@@ -549,6 +558,10 @@ export function bundleToMarkdown(bundle: EvidenceBundle): string {
         ["Always redacted", "passwords, tokens, API keys, Authorization / Bearer values, cookies, JWTs, card numbers, CVV, SSN"],
         ["Email / phone masking", `${p.privacy.redactEmails ? "emails masked" : "emails kept"}, ${p.privacy.redactPhones ? "phones masked" : "phones kept"}`],
         ["Outbound response guard", p.responseGuard.enabled ? "on" : "off"],
+        [
+          "In-flight redaction",
+          p.redaction.enabled ? `on (${mdEscape(p.redaction.action)}): ${[p.redaction.directions.outbound && "outbound", p.redaction.directions.inbound && "inbound"].filter(Boolean).join(" and ") || "no direction"}` : "off",
+        ],
         ["Agent API key required", p.access.requireAgentApiKey ? "yes" : "no"],
         ["Global rate limit", `${p.access.rateLimitPerMinute} requests / minute / IP`],
         ["Trusted identity proxy (SSO)", p.access.ssoTrustProxyHeader ? "on (verified end users possible)" : "off (end users are agent-claimed)"],

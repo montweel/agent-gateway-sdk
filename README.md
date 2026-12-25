@@ -132,6 +132,7 @@ Licenses are offline Ed25519 keys and nothing phones home. Every new install get
 | Approval queue + dashboard approvals, signed approval links | ✅ | ✅ | ✅ |
 | Lockdown / Approval-only switch, business hours, alerts & daily digest | ✅ | ✅ | ✅ |
 | PII & secret scrubber, outbound response guard, CSV export | ✅ | ✅ | ✅ |
+| **In-flight redaction (DLP)**: secrets & PII masked in requests and responses, HTTP and MCP | ✅ | ✅ | ✅ |
 | Shadow (dry-run) rules & Policy Time-Machine replay | ✅ | ✅ | ✅ |
 | **Monitor mode** (dry run for the whole gateway or one rule) | ✅ | ✅ | ✅ |
 | **Hash-Chained Audit Ledger**: every row chained | ✅ | ✅ | ✅ |
@@ -326,8 +327,70 @@ An approval names the exact hash you reviewed, so a definition that changes in b
   - **Secrets:** they are scrubbed in-flight, or the response is withheld.
   - It works in proxy mode, middleware mode and on every MCP transport.
 
-### 5. Proof: a tamper-evident audit ledger
+#### In-flight redaction (DLP)
 
+The scrubber above cleans what Mont *stores*. In-flight redaction cleans what is *sent*: secrets and PII are masked in agent requests before your API or MCP server sees them, and in responses before the agent sees them. It runs locally, needs no extra packages, works on every license tier and is **off by default**. Turn it on in `config.json` (or `POST /config`):
+
+```json
+"redaction": {
+  "enabled": true,
+  "directions": { "outbound": true, "inbound": true },
+  "action": "redact",
+  "detectors": { "email": true, "ssn": false },
+  "customPatterns": [{ "name": "EMPLOYEE_ID", "regex": "EMP-\\d{6}", "replacement": "[EMPLOYEE]" }],
+  "allowlistPatterns": ["sk_test_.*"],
+  "exemptHeaders": ["authorization", "cookie", "set-cookie", "x-api-key", "x-auth-token"]
+}
+```
+
+`outbound` means agent to API / tool; `inbound` means the response. Leave out any key to keep its default.
+
+| `action` | What happens to a payload with a match |
+|---|---|
+| `redact` (default) | the value becomes a placeholder such as `[REDACTED:AWS_ACCESS_KEY]`, and the payload goes on |
+| `block` | the request is refused with `403`, or the response withheld with `502`. The error names the detector and the field, never the value |
+| `monitor` | nothing changes; the match is logged as `WOULD_REDACT` |
+
+Gateway-wide or per-rule [monitor mode](#monitor-mode-dry-run) makes redaction a dry run too, logged as `WOULD_REDACT` or `WOULD_BLOCK`. Lockdown still blocks everything.
+
+| Detector | Default | Finds |
+|---|---|---|
+| `openaiKey`, `anthropicKey`, `stripeKey`, `githubToken`, `slackToken`, `awsAccessKey` | on | keys and tokens in the provider's own format |
+| `jwt`, `privateKey` | on | JSON Web Tokens, PEM private keys |
+| `bearerToken`, `credentialAssignment` | on | `Bearer <token>`; `password=…`, `api_key=…` and similar in text |
+| `creditCard` | on | card numbers with a card network's prefix **and** a valid Luhn checksum |
+| `ssn` | on | US Social Security numbers written `123-45-6789` |
+| `email`, `phone` | off | email addresses, phone numbers |
+
+**What is scanned**
+
+- **HTTP requests:** JSON, form (`application/x-www-form-urlencoded`) and text bodies, the path, query values and headers. `exemptHeaders` go through unchanged because the upstream needs them; they are still masked in the audit log. `Content-Length` is recalculated.
+- **HTTP responses:** JSON, text and event streams, also when compressed with gzip, brotli or deflate, plus headers. A masked response is sent uncompressed with a new `Content-Length`, without the original `ETag`. Images, audio, video, PDF and `application/octet-stream` are passed on without scanning. In Express middleware mode, headers are held back until the body has been checked, even after `writeHead()`.
+- **MCP:** `tools/call` arguments, and results (`text` content, `structuredContent`, errors) on every transport, including batches and SSE.
+- **Held requests** are stored masked, so the masked version is what runs after approval. An approver's edits are scanned as well. In monitor mode the encrypted original is kept.
+
+**When something cannot be scanned**, Mont does not let it through, except in a dry run:
+
+- Multipart uploads, binary request bodies and unknown encodings get `415` while outbound redaction is `redact` or `block`.
+- Payloads over 10 MB, nested deeper than 100 levels, or on which a custom pattern runs for more than about 100 ms are refused or withheld. Request bodies keep the normal 1 MB limit.
+- An invalid regex or action gives `400` on `POST /config`. In a hand-edited file, the bad entry is reported on the console and skipped, everything else keeps running, and a bad action counts as `redact`.
+
+**Audit.** The row records the direction, detector, field path and number of matches, for example `{"detector":"AWS_ACCESS_KEY","path":"$.note","count":1}`. The matched value is never stored. The record is part of the hash chain, the CSV, the evidence pack and the row details in the dashboard. A match in a response adds its own row: `RESPONSE_SCRUBBED`, `RESPONSE_BLOCKED`, `WOULD_REDACT` or `WOULD_BLOCK`.
+
+**Limits to know about**
+
+- A JSON *number* that is a card number becomes a string placeholder. A tool with a strict `outputSchema`, or an API that expects a number, may reject it.
+- About 1 in 10 random 16-digit IDs that start like a card number also pass the Luhn check. Add your ID format to `allowlistPatterns`; a pattern must match the whole value.
+- JSON fields are not masked because of their name alone: `{"password": "hunter2"}` is sent as is, or login calls would break. The audit log still masks it.
+- Rewriting a JSON body can round integers above 2^53. Bodies without a match are sent byte for byte.
+- In `redact` mode a match in the URL path is masked only in the log, because a changed path would be a different endpoint. `block` refuses it.
+- Percent-encoding is undone in query strings, paths and form bodies, also when applied several times, but not inside JSON or plain text.
+- A secret split across two events of a stream is not recognised.
+- MCP `resources/read`, `prompts/get` and tool descriptions are not covered yet.
+
+**Upgrading:** `logs.db` is migrated on first start and existing rows keep their hashes. Restart *every* gateway process that shares the data folder before you turn redaction on. An older process does not know the `redaction` column and could seal a row with a hash that fails verification.
+
+### 5. Proof: a tamper-evident audit ledger
 - **Cryptographic hash chain.** Every audit row is chained with SHA-256:
   `row_hash = SHA-256(prev_hash + id, timestamp, caller, route, decision, redacted request, …, end user, approver, redacted response)`.
   - **Verify Audit Ledger** (Pro; Audit Logs page, or `GET /audit/verify`) re-hashes the chain and pinpoints any edited, deleted, inserted or truncated row.
@@ -473,6 +536,8 @@ The image is a multi-stage build on Node 22 (Debian bookworm-slim, glibc, for th
   "complianceFrameworks": ["PCI-DSS", "SOC2"]
 }
 ```
+
+**In-flight redaction** (`"redaction"` in `config.json`): see [In-flight redaction (DLP)](#in-flight-redaction-dlp).
 
 **SDK options** (`createAgentGateway({...})`):
 - `port`

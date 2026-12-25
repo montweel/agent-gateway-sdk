@@ -16,19 +16,31 @@ export type InspectOutcome = {
 } | {
     action: "modified";
     body: Buffer;
+    headers?: HeaderEdits;
 } | {
     action: "block";
     message: string;
     violations: unknown[];
+    headers?: HeaderEdits;
 };
+export type ResponseHeaders = Record<string, string | string[]>;
+/** Header values to set; null removes the header. */
+export type HeaderEdits = Record<string, string | string[] | null>;
+/** Sees a complete response before the agent does, and may replace it or withhold it. */
+export type ResponseInspector = (r: {
+    status: number;
+    headers: ResponseHeaders;
+    body: Buffer;
+}) => Promise<InspectOutcome>;
 export interface ProxyOptions {
     /** Path + query sent upstream. Default: req.originalUrl (workspace path prefixes are already stripped here). */
     forwardUrl?: string;
-    /**
-     * Outbound response guard: sees the complete, decompressed upstream body before the agent
-     * does, and may replace it or withhold it (502 Response Policy Violation).
-     */
-    inspectResponse?: (status: number, contentType: string | null, body: Buffer) => Promise<InspectOutcome>;
+    /** Response guard and in-flight redaction. The body it gets is decompressed. Withheld = 502 Response Policy Violation. */
+    inspectResponse?: ResponseInspector;
+    /** Body to send instead of the parsed JSON body (a form or text body, see httpRedaction.ts). */
+    body?: Buffer;
+    /** Applied to everything this module prints. */
+    mask?: (text: string) => string;
 }
 /**
  * Forwards an ALLOWED request to targetUrl.

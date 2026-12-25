@@ -33,8 +33,8 @@ function buildSnapshot(ctx, s) {
 }
 function createAudit(ctx) {
     async function logStrict(e) {
-        const write = ctx.db.run(`INSERT INTO agent_logs (timestamp, method, path, status, user_agent, agent_key, action_id, caller_ip, detail, amount, workspace_id, shadow, request_snapshot, end_user, end_user_verified, response_pending, policy_mode, tool_schema_hash, approved_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
+        const write = ctx.db.run(`INSERT INTO agent_logs (timestamp, method, path, status, user_agent, agent_key, action_id, caller_ip, detail, amount, workspace_id, shadow, request_snapshot, end_user, end_user_verified, response_pending, policy_mode, tool_schema_hash, approved_by, redaction)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
             new Date().toISOString(),
             e.method,
             (0, utils_1.truncate)(ctx.redactor.text(e.path), constants_1.MAX_LOG_PATH_LENGTH),
@@ -54,6 +54,7 @@ function createAudit(ctx) {
             e.policyMode === "monitor" ? "monitor" : null,
             e.toolSchemaHash ?? null,
             e.approvedBy ?? null,
+            e.redaction ?? null,
         ]);
         try {
             const { lastID } = await (0, utils_1.withTimeout)(write, ctx.dbTimeoutMs, "audit log write");
@@ -63,7 +64,7 @@ function createAudit(ctx) {
         catch (err) {
             // The request is about to be refused. If the timed-out row still lands later, it must
             // not claim the request was ALLOWED/QUEUED (or, in monitor mode, forwarded as WOULD_*).
-            if (err instanceof utils_1.DbTimeoutError && ["ALLOWED", "QUEUED", "WOULD_BLOCK", "WOULD_REQUIRE_APPROVAL"].includes(e.status)) {
+            if (err instanceof utils_1.DbTimeoutError && ["ALLOWED", "QUEUED", "WOULD_BLOCK", "WOULD_REQUIRE_APPROVAL", "WOULD_REDACT"].includes(e.status)) {
                 write.then((r) => void correctLateRow(r.lastID, e), () => undefined);
             }
             throw err;
@@ -78,7 +79,7 @@ function createAudit(ctx) {
         const note = "Refused (fail-closed): the audit write timed out, so the request was not forwarded.";
         try {
             // Nothing was forwarded, so no response is coming: clearing response_pending also lets the sealer go on.
-            const r = await ctx.db.run("UPDATE agent_logs SET status = 'BLOCKED', detail = ?, response_pending = NULL, shadow = NULL, policy_mode = NULL WHERE id = ? AND row_hash IS NULL", [note, id]);
+            const r = await ctx.db.run("UPDATE agent_logs SET status = 'BLOCKED', detail = ?, response_pending = NULL, shadow = NULL, policy_mode = NULL, redaction = NULL WHERE id = ? AND row_hash IS NULL", [note, id]);
             if (r.changes === 0) {
                 await ctx.db.run(`INSERT INTO agent_logs (timestamp, method, path, status, user_agent, agent_key, action_id, caller_ip, detail, amount, workspace_id, end_user, end_user_verified, tool_schema_hash)
            VALUES (?, ?, ?, 'BLOCKED', ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`, [
@@ -140,7 +141,9 @@ async function queuePending(ctx, audit, q) {
     // The agent's justification: an explicit header / _meta value, else a justification / reason /
     // summary field in the payload (HTTP body or MCP tool arguments).
     const justification = q.agentReason ?? (0, justification_1.justificationFromBodyText)(q.originalBody);
-    const agentReason = justification ? r.text(justification) : null;
+    const agentReason = justification ? (0, utils_1.truncate)(r.text(justification), constants_1.MAX_AGENT_REASON_LENGTH) : null;
+    // Built from the rule, but a rule can quote what it compared with.
+    const matchedPolicy = r.text(q.matched);
     const queuedAt = new Date().toISOString();
     const expiresAt = Date.now() + constants_1.PENDING_TTL_MS;
     const displayPath = (0, utils_1.truncate)(r.text((0, utils_1.redactQueryString)(q.originalPath)), constants_1.MAX_LOG_PATH_LENGTH);
@@ -163,7 +166,7 @@ async function queuePending(ctx, audit, q) {
         q.caller.agentKeyId,
         q.caller.agentKeyPrefix,
         agentReason,
-        q.matched,
+        matchedPolicy,
         q.kind,
         q.kind === "mcp" ? ctx.instanceId : null,
         wsId,
@@ -197,7 +200,8 @@ async function queuePending(ctx, audit, q) {
             caller: q.caller,
             userAgent: q.caller.userAgent,
             actionId: inserted.lastID,
-            detail: q.kind === "mcp" ? `mcp ${q.matched}` : q.matched,
+            detail: [q.kind === "mcp" ? `mcp ${q.matched}` : q.matched, q.redactionDetail].filter(Boolean).join("; "),
+            redaction: q.redaction ?? null,
             amount: q.amount ?? null,
             workspaceId: wsId,
             snapshot: q.snapshot ?? null,
@@ -222,7 +226,7 @@ async function queuePending(ctx, audit, q) {
         agentKey: q.caller.agentKeyName,
         agentKeyPrefix: q.caller.agentKeyPrefix,
         agentReason,
-        matchedPolicy: q.matched,
+        matchedPolicy,
         workspace: (0, notify_1.workspaceNotice)(q.workspace),
     });
     return { ok: true, id: inserted.lastID, queuedAt, expiresAt };

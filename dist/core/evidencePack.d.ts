@@ -31,6 +31,8 @@ export interface EvidenceLog {
     policyMode: "enforce" | "monitor";
     /** MCP: SHA-256 of the tool definition that was active when the call was decided. */
     toolSchemaHash: string | null;
+    /** In-flight redaction: direction, detector names, JSON paths and counts. Never a value. */
+    redaction: unknown;
     request: unknown;
     response: unknown;
     approverEdit: {

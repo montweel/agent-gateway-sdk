@@ -32,8 +32,11 @@ export declare function toolRefusal(id: JsonRpcId, text: string, decision: strin
 export declare function rpcError(id: JsonRpcId, code: number, message: string): JsonRpcMessage;
 /** The same tools/call with the approver's edited arguments. */
 export declare function withArguments(msg: JsonRpcMessage, override: ExecuteOverride | undefined): JsonRpcMessage;
-export type GateOutcome<T> = {
+export type GateOutcome<T> = 
+/** Send `message`: the call as it came, or with its arguments redacted. */
+{
     kind: "forward";
+    message: JsonRpcMessage;
     workspaceId: number;
     toolSchemaHash: string | null;
 } | {
@@ -54,7 +57,7 @@ export declare function gateToolCall<T>(guard: McpGuard, msg: JsonRpcMessage, ca
     approvalWaitMs: number;
     signal?: AbortSignal;
 }, executeLater: (override: ExecuteOverride | undefined, workspaceId: number, toolSchemaHash: string | null) => Promise<ExecuteOutcome<T>>): Promise<GateOutcome<T>>;
-/** Applies the outbound response guard to the reply for one tools/call (null = not that call's reply). */
+/** Applies the outbound response guard and in-flight redaction to the reply for one tools/call. */
 export declare function guardToolReply(guard: McpGuard, m: JsonRpcMessage, callId: JsonRpcId, info: {
     toolName: string;
     workspaceId: number;

@@ -40,6 +40,8 @@ export interface AuditEntry {
     snapshot?: string | null;
     /** MCP: SHA-256 of the tool definition that was active (see toolPins.ts). */
     toolSchemaHash?: string | null;
+    /** What in-flight redaction found (DlpVerdict.record). Holds no values. */
+    redaction?: string | null;
     /** Who decided (TOOL_EVENT approvals; request decisions are written by approvals.ts). */
     approvedBy?: string | null;
     /**
@@ -94,6 +96,9 @@ export interface QueueRequest {
     /** MCP: the server and the tool definition active now; approvals.ts re-checks them at release. */
     mcpServerId?: string | null;
     toolSchemaHash?: string | null;
+    /** What in-flight redaction found in the request (already masked here, unless in monitor mode). */
+    redaction?: string | null;
+    redactionDetail?: string | null;
 }
 export type QueueResult = {
     ok: true;

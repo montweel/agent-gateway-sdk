@@ -229,13 +229,13 @@ export function EmergencyBar({
               <strong className="text-slate-900">{summary.counts.BLOCKED + summary.counts.RATE_LIMITED}</strong> refused
             </span>
             <span>
-              <strong className="text-slate-900">{summary.counts.ALLOWED + summary.counts.APPROVED + monitored}</strong> allowed
+              <strong className="text-slate-900">{summary.counts.ALLOWED + summary.counts.APPROVED + monitored + (summary.counts.WOULD_REDACT ?? 0) - (summary.monitoredResponses ?? 0)}</strong> allowed
             </span>
             <span className={summary.pending > 0 ? 'font-semibold text-amber-700' : ''}>
               <strong>{summary.pending}</strong> waiting for you
             </span>
             {monitored > 0 && (
-              <span className="font-semibold text-orange-700" title="Forwarded in monitor mode (dry run), although a rule would have blocked or held them">
+              <span className="font-semibold text-orange-700" title="Forwarded in monitor mode (dry run), although a rule or in-flight redaction would have stopped them">
                 <strong>{monitored}</strong> would be stopped
                 {(summary.moneyMonitored ?? 0) > 0 && ` (${money(summary.moneyMonitored ?? 0)})`}
               </span>

@@ -60,6 +60,7 @@ export {
   inspectMcpResult,
   scanDescriptor,
   canonicalJson,
+  createWireScanner,
 } from "./core";
 export type {
   Redactor,
@@ -75,6 +76,9 @@ export type {
   Workspace,
   SimulationReport,
   Finding,
+  WireFinding,
+  WireScan,
+  WireScanner,
 } from "./core";
 export { createMcpHttpProxy, startMcpStdioProxy, gateToolCall, parseSse } from "./mcpProxy";
 export type { McpHttpProxyOptions, McpStdioProxyOptions, McpStdioProxy } from "./mcpProxy";
@@ -88,6 +92,9 @@ export type {
   PolicyCondition,
   PolicyOperator,
   PolicyTier,
+  RedactionConfig,
+  RedactionDetectors,
+  RedactionPattern,
   Rule,
   RuleMode,
   Rules,

@@ -14,7 +14,12 @@ import type { GatewayContext } from "./context";
  * before releasing a request. The edit is merged into the ORIGINAL request (payloadPatch.ts),
  * re-checked against the rule, recorded (redacted original + redacted modified) in the audit log,
  * and forwarded with a freshly computed Content-Length.
+ *
+ * In-flight redaction runs once more at release: an approver can type a secret into an edit, and a
+ * request may have been held before redaction was switched on.
  */
+/** Characters of a reply that are masked to make its 500-character preview. */
+export declare const PREVIEW_INPUT_CHARS: number;
 export type Decision = "APPROVE" | "REJECT" | "RETRY";
 export interface ServiceResult {
     status: number;

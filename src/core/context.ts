@@ -19,6 +19,7 @@ import type { WorkspaceStore } from "./workspaces";
 import type { AuditLedger } from "./auditLedger";
 import type { PolicyModeResolver } from "./policyMode";
 import type { ToolPins } from "./toolPins";
+import type { WireDlp } from "./wireDlp";
 
 /** First-boot owner creation key. Lives in memory only; cleared once an owner exists. */
 export interface SetupState {
@@ -53,6 +54,8 @@ export interface GatewayContext {
   approvals: ApprovalService;
   /** PII & secret scrubber applied before anything is stored or sent out. */
   redactor: Redactor;
+  /** v2.3 in-flight redaction of requests and responses (config.json "redaction"). */
+  dlp: WireDlp;
   /** MCP tool calls currently held open waiting for a decision (action id -> waiter). */
   mcpWaiters: Map<number, McpWaiter>;
   /** "<hostname>:<pid>:<nonce>": identifies this process as the owner of held MCP calls and worker leases. */

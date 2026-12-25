@@ -1,6 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.editRequiresPro = void 0;
+exports.editRequiresPro = exports.PREVIEW_INPUT_CHARS = void 0;
 exports.approverLabel = approverLabel;
 exports.createApprovalService = createApprovalService;
 const constants_1 = require("./constants");
@@ -16,6 +16,29 @@ const workspaces_1 = require("./workspaces");
 const operatingMode_1 = require("./operatingMode");
 const payloadPatch_1 = require("./payloadPatch");
 const payloadCapture_1 = require("./payloadCapture");
+const wireDlp_1 = require("./wireDlp");
+const wireRedactor_1 = require("./wireRedactor");
+/**
+ * Approval state machine, shared by the dashboard API and the signed phone links.
+ *
+ *   PENDING --approve--> EXECUTING --ok--> APPROVED --revoke--> APPROVED (+revoked_at, caller blocked)
+ *                              \--error--> FAILED --retry--> EXECUTING
+ *   PENDING|FAILED --reject--> REJECTED
+ *   PENDING|FAILED --24h----> EXPIRED
+ *
+ * EXECUTING is claimed with a conditional UPDATE, so two deciders (two admins, or an
+ * admin and a phone link) can never replay the same action twice.
+ *
+ * v2.0 "Edit & Approve": an approver may change the body / query (HTTP) or the arguments (MCP)
+ * before releasing a request. The edit is merged into the ORIGINAL request (payloadPatch.ts),
+ * re-checked against the rule, recorded (redacted original + redacted modified) in the audit log,
+ * and forwarded with a freshly computed Content-Length.
+ *
+ * In-flight redaction runs once more at release: an approver can type a secret into an edit, and a
+ * request may have been held before redaction was switched on.
+ */
+/** Characters of a reply that are masked to make its 500-character preview. */
+exports.PREVIEW_INPUT_CHARS = 64 * 1024;
 /**
  * Who decided, as recorded in agent_logs.approved_by and shown to auditors. `actor` is the raw
  * decider id used everywhere else (decided_by, API responses): the dashboard account, "sso:<user>",
@@ -104,8 +127,8 @@ function createApprovalService(ctx) {
     const wsIdOf = (row) => row.workspace_id ?? constants_1.DEFAULT_WORKSPACE_ID;
     async function logDecision(row, status, actorName, detail, payloads = { original: null, modified: null }) {
         await db.run(`INSERT INTO agent_logs (timestamp, method, path, status, user_agent, agent_key, action_id, caller_ip, detail, amount, workspace_id, original_payload, modified_payload,
-                               end_user, end_user_verified, approved_by, response_payload, tool_schema_hash)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
+                               end_user, end_user_verified, approved_by, response_payload, tool_schema_hash, redaction)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
             new Date().toISOString(),
             row.method,
             row.path,
@@ -127,6 +150,7 @@ function createApprovalService(ctx) {
             status === "APPROVED" || status === "REJECTED" ? approverLabel(actorName) : null,
             payloads.response ?? null,
             row.tool_schema_hash ?? null,
+            payloads.redaction ?? null,
         ]);
         ctx.ledger.kick();
     }
@@ -222,6 +246,7 @@ function createApprovalService(ctx) {
             body,
             usedRedactedCopy: orig.usedRedactedCopy,
             edited: true,
+            replaced: true,
             originalPayload: JSON.stringify({ body: shownBody ?? null, query: shownQuery }),
             modifiedPayload: JSON.stringify(r.json({ body: newBody ?? null, query: newQuery })),
             modifiedBody: edits.body !== undefined ? r.jsonText(JSON.stringify(edits.body)) : null,
@@ -264,15 +289,17 @@ function createApprovalService(ctx) {
             });
             const raw = await (0, proxy_1.readCapped)(upstreamRes);
             const text = raw.toString("utf-8");
-            // The upstream reply is stored and shown to approvers: scrub it like everything else.
-            const preview = ctx.redactor.text(`${upstreamRes.status} ${text.slice(0, 500)}`);
+            // The upstream reply is stored and shown to approvers: scrub it like everything else, and only
+            // then cut it, because half a secret would not be recognised.
+            const preview = `${upstreamRes.status} ${ctx.redactor.text(text.slice(0, exports.PREVIEW_INPUT_CHARS)).slice(0, 500)}`;
             // fetch() has already decompressed the body.
             const response = config.audit.capturePayloads
                 ? (0, payloadCapture_1.formatResponse)(ctx, { status: upstreamRes.status, contentType: upstreamRes.headers.get("content-type"), body: raw, overflow: false, bytes: raw.length })
                 : null;
             // Done: the secrets are no longer needed, so wipe them for good.
             await db.run("UPDATE pending_actions SET status = 'APPROVED', response_preview = ?, encrypted_payload = NULL, patch_encrypted = NULL WHERE id = ?", [preview, id]);
-            await logDecision(row, "APPROVED", actorName, req.edited ? `edited by approver: ${req.changes.join("; ")}` : null, {
+            await logDecision(row, "APPROVED", actorName, [req.edited ? `edited by approver: ${req.changes.join("; ")}` : null, req.dlp?.detail].filter(Boolean).join("; ") || null, {
+                redaction: req.dlp?.record,
                 original: req.originalPayload,
                 modified: req.modifiedPayload,
                 amountBody: req.edited ? parseOrUndefined(req.body) ?? null : undefined,
@@ -299,7 +326,8 @@ function createApprovalService(ctx) {
             // before the failure, so a human must choose to RETRY.
             const timedOut = (0, proxy_1.isTimeoutError)(e);
             const reason = timedOut ? "the target did not respond in time" : "the target could not be reached";
-            console.error("Replay failed:", e);
+            const cause = e;
+            console.error("Replay failed:", [cause.name, cause.cause?.code].filter(Boolean).join(" ")); // the message can quote the URL
             await db.run("UPDATE pending_actions SET status = 'FAILED', response_preview = ? WHERE id = ?", [`Replay failed: ${reason}.`, id]).catch(() => undefined);
             return err(timedOut ? 504 : 502, timedOut ? "Gateway Timeout" : "Bad Gateway", `Replay failed (${reason}). The action is marked FAILED; an admin can retry it.`, {
                 id,
@@ -317,11 +345,45 @@ function createApprovalService(ctx) {
         const fresh = await db.get("SELECT id, status, decided_by FROM pending_actions WHERE id = ?", [row.id]);
         return alreadyTaken(fresh ?? { ...row, status: "EXPIRED" });
     }
+    /** In-flight redaction of the request that is about to run (stored, or edited by the approver). */
+    function redactRelease(dlp, row, req, parsedBody) {
+        const body = (0, wireDlp_1.attempt)(() => {
+            if (req.body === null)
+                return null;
+            if (parsedBody === undefined) {
+                if (!/x-www-form-urlencoded/i.test((0, utils_1.parseJsonObject)(row.headers)["content-type"] ?? ""))
+                    return dlp.scanner.text(req.body, "$");
+                const form = (0, wireDlp_1.redactFormText)(dlp.scanner, req.body, "form");
+                return { value: form.text, changed: form.text !== req.body, findings: form.findings };
+            }
+            return dlp.scanner.json(parsedBody, "$");
+        });
+        const url = (0, wireDlp_1.attempt)(() => (row.kind === "mcp" ? { url: req.path, findings: [] } : (0, wireDlp_1.redactUrlQuery)(dlp.scanner, req.path)));
+        const verdict = (0, wireDlp_1.judge)(dlp, "outbound", (0, wireRedactor_1.mergeFindings)([body.value?.findings ?? [], url.value?.findings ?? []]), body.problem ?? url.problem);
+        if (verdict.act === "pass")
+            return { req, parsedBody, verdict };
+        if (verdict.act !== "redact")
+            return { req: { ...req, dlp: verdict }, parsedBody, verdict };
+        const changed = body.value?.changed ?? false;
+        const nextBody = changed && parsedBody !== undefined ? body.value.value : parsedBody;
+        return {
+            req: {
+                ...req,
+                dlp: verdict,
+                body: !changed ? req.body : parsedBody === undefined ? body.value.value : JSON.stringify(nextBody),
+                path: url.value?.url ?? req.path,
+                replaced: req.replaced || changed,
+            },
+            parsedBody: nextBody,
+            verdict,
+        };
+    }
     /**
      * Everything that must hold before an APPROVE / RETRY may run: lockdown, blocked caller, the
      * stored request, the approver's edits, the rule re-evaluated against the payload that will run,
-     * and (for edits) the rule's hard spending budget. Shared by decide() and previewEdit(), so the
-     * chat Edit & Approve flows are checked exactly like the dashboard. `dryRun` never writes.
+     * (for edits) the rule's hard spending budget, and in-flight redaction. Shared by decide() and
+     * previewEdit(), so the chat Edit & Approve flows are checked exactly like the dashboard. `dryRun`
+     * never writes.
      */
     async function checkRelease(row, decision, edits, dryRun) {
         const id = row.id;
@@ -393,8 +455,18 @@ function createApprovalService(ctx) {
             return refuse(err(409, "Conflict", `${row.method} ${rulePath} no longer has a rule (default deny), so this action cannot run. Reject it instead.`));
         }
         const parsedBody = req.body !== null ? parseOrUndefined(req.body) : undefined;
+        const dlp = ctx.dlp.forRule(entry?.rule);
+        const release = () => {
+            if (!dlp?.outbound)
+                return { req, parsedBody };
+            const r = redactRelease(dlp, row, req, parsedBody);
+            if (r.verdict.act !== "block")
+                return { req: r.req, parsedBody: r.parsedBody };
+            const what = r.verdict.findings.length > 0 ? `contains sensitive data (${(0, wireDlp_1.describeWireFindings)(r.verdict.findings)})` : "cannot be scanned for sensitive data";
+            return refuse(err(409, "Conflict", `The request ${what}, so it cannot run while in-flight redaction blocks. ${req.edited ? "Change the edit, or reject it." : "Edit it, or reject it."}`, { blockedBy: "redaction" }));
+        };
         if (!entry || monitored)
-            return { req, parsedBody };
+            return release();
         const verdict = (0, policy_1.evaluateRule)(entry.rule, {
             body: parsedBody,
             query: row.kind === "mcp" ? {} : queryFromPath(req.path),
@@ -414,7 +486,7 @@ function createApprovalService(ctx) {
                 return refuse(err(409, "Conflict", `The edited request exceeds the spending budget for ${row.method} ${rulePath}: ${over} Change the edit, or reject it.`, { blockedBy: "budget" }));
             }
         }
-        return { req, parsedBody };
+        return release();
     }
     /**
      * Dry run of an Edit & Approve (no claim, no replay, no writes): null when decide() with the same
@@ -477,7 +549,7 @@ function createApprovalService(ctx) {
         const localWaiter = row.kind === "mcp" ? ctx.mcpWaiters.get(id) : undefined;
         const reserved = localWaiter ? localWaiter.reserve() : false;
         // MCP calls held by another process need the edit too: it travels encrypted with the claim.
-        const patchEncrypted = row.kind === "mcp" && req.edited ? (0, crypto_1.encryptPayload)(JSON.stringify({ arguments: parsedBody }), ctx.config.replayEncryptionKey()) : null;
+        const patchEncrypted = row.kind === "mcp" && req.replaced ? (0, crypto_1.encryptPayload)(JSON.stringify({ arguments: parsedBody }), ctx.config.replayEncryptionKey()) : null;
         const claim = await db.run(`UPDATE pending_actions SET status = 'EXECUTING', decided_by = ?, modified_body = ?, modified_query = ?, patch_encrypted = ?
        WHERE id = ? AND status = ? AND (expires_at IS NULL OR expires_at > ?)`, [actorName, req.modifiedBody, req.modifiedQuery, patchEncrypted, id, from, Date.now()]);
         if (claim.changes === 0) {
@@ -497,8 +569,8 @@ function createApprovalService(ctx) {
     /** APPROVE for a held MCP tool call: the waiting transport runs the call (with the approver's edits) now. */
     async function releaseMcp(row, actorName, waiter, req, args) {
         const id = row.id;
-        const payloads = { original: req.originalPayload, modified: req.modifiedPayload, amountBody: req.edited ? (args ?? null) : undefined };
-        const editNote = req.edited ? `; edited by approver: ${req.changes.join("; ")}` : "";
+        const payloads = { original: req.originalPayload, modified: req.modifiedPayload, amountBody: req.edited ? (args ?? null) : undefined, redaction: req.dlp?.record };
+        const editNote = `${req.edited ? `; edited by approver: ${req.changes.join("; ")}` : ""}${req.dlp?.detail ? `; ${req.dlp.detail}` : ""}`;
         if (!waiter && row.owner && row.owner !== ctx.instanceId && (0, instance_1.ownerAlive)(row.owner)) {
             // Another gateway process (e.g. a stdio MCP proxy) holds this call. The row is now
             // EXECUTING; that process sees it on its next poll, runs the call and records the result.
@@ -522,7 +594,7 @@ function createApprovalService(ctx) {
             ]);
             return err(410, "Gone", `The agent is no longer waiting for action ${id}, so it was not executed. It must call the tool again.`);
         }
-        const out = await waiter.onDecision("APPROVE", req.edited ? { arguments: args } : undefined);
+        const out = await waiter.onDecision("APPROVE", req.replaced ? { arguments: args } : undefined);
         const preview = ctx.redactor.text(out.preview).slice(0, 500);
         await db.run("UPDATE pending_actions SET status = ?, response_preview = ?, encrypted_payload = NULL, patch_encrypted = NULL WHERE id = ?", [
             out.ok ? "APPROVED" : "FAILED",

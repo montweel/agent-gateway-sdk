@@ -193,6 +193,57 @@ export interface GatewayConfig {
     audit: AuditConfig;
     /** MCP tool pinning and poisoning detection (config.json "mcpSecurity"). See toolPins.ts. */
     mcpSecurity: McpSecurityConfig;
+    /** In-flight PII and secret redaction (config.json "redaction"). Off by default. See wireDlp.ts. */
+    redaction: RedactionConfig;
+}
+/** Which built-in detectors run. Emails and phone numbers are off by default, everything else is on. */
+export interface RedactionDetectors {
+    openaiKey: boolean;
+    anthropicKey: boolean;
+    stripeKey: boolean;
+    githubToken: boolean;
+    awsAccessKey: boolean;
+    slackToken: boolean;
+    jwt: boolean;
+    privateKey: boolean;
+    /** "Bearer <token>" in text. */
+    bearerToken: boolean;
+    /** password=..., api_key: "..." in text. */
+    credentialAssignment: boolean;
+    /** Checked with Luhn and against the number ranges of the card networks. */
+    creditCard: boolean;
+    /** US social security numbers written as 123-45-6789. */
+    ssn: boolean;
+    email: boolean;
+    phone: boolean;
+}
+export interface RedactionPattern {
+    /** Appears in the placeholder and the audit log: [REDACTED:<name>]. */
+    name: string;
+    /** JavaScript regular expression, case-sensitive, at most 256 characters. */
+    regex: string;
+    /** Literal text. Default: [REDACTED:<name>]. */
+    replacement?: string;
+}
+export interface RedactionConfig {
+    enabled: boolean;
+    directions: {
+        /** What agents send: MCP tools/call arguments, HTTP bodies, query values and headers. */
+        outbound: boolean;
+        /** What they get back: MCP tool results and HTTP response bodies. */
+        inbound: boolean;
+    };
+    /**
+     * "redact" (default): mask and forward. "block": refuse the request / withhold the response.
+     * "monitor": change nothing, only log. Policy monitor mode has the same effect as "monitor".
+     */
+    action: "redact" | "block" | "monitor";
+    detectors: RedactionDetectors;
+    customPatterns: RedactionPattern[];
+    /** A detected value that one of these regular expressions matches completely is left alone. */
+    allowlistPatterns: string[];
+    /** Request and response headers that are never changed on the wire (they are still masked in logs). */
+    exemptHeaders: string[];
 }
 export interface McpSecurityConfig {
     rugPull: {
@@ -336,6 +387,8 @@ export type LogStatus = "ALLOWED" | "BLOCKED" | "QUEUED" | "RATE_LIMITED" | "APP
  | "WOULD_BLOCK"
 /** Monitor mode: the request was FORWARDED; enforced, it would have waited for a human. */
  | "WOULD_REQUIRE_APPROVAL"
+/** In-flight redaction, dry run: sensitive data went through unchanged; enforced, it would have been masked. */
+ | "WOULD_REDACT"
 /** Not a request: an MCP tool definition was pinned, changed, flagged, quarantined or approved. */
  | "TOOL_EVENT";
 export declare const LOG_STATUSES: LogStatus[];

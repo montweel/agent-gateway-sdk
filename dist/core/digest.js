@@ -4,6 +4,7 @@ exports.DIGEST_WINDOW_HOURS = void 0;
 exports.buildDigest = buildDigest;
 exports.formatMoney = formatMoney;
 exports.digestSentence = digestSentence;
+const wireDlp_1 = require("./wireDlp");
 const protection_1 = require("./protection");
 /**
  * Zero-LLM "money saved" digest: one SQLite aggregation over the last 24 hours of agent_logs,
@@ -33,7 +34,7 @@ async function buildDigest(ctx, workspaceId = null, now = Date.now()) {
               CASE WHEN request_snapshot IS NOT NULL AND json_valid(request_snapshot) THEN json_extract(request_snapshot, '$.body.amount') END AS snap_amount,
               CASE WHEN request_snapshot IS NOT NULL AND json_valid(request_snapshot) THEN json_extract(request_snapshot, '$.body.price') END AS snap_price
        FROM agent_logs
-       WHERE timestamp >= ?${wf.sql}
+       WHERE timestamp >= ? AND NOT (status IN ('WOULD_BLOCK', 'WOULD_REDACT') AND ${wireDlp_1.INBOUND_FINDING_SQL})${wf.sql}
      ),
      v AS (
        SELECT status,
@@ -47,7 +48,7 @@ async function buildDigest(ctx, workspaceId = null, now = Date.now()) {
        FROM w
      )
      SELECT
-       SUM(CASE WHEN status IN ('ALLOWED', 'BLOCKED', 'QUEUED', 'RATE_LIMITED', 'WOULD_BLOCK', 'WOULD_REQUIRE_APPROVAL') AND NOT is_decision THEN 1 ELSE 0 END) AS total,
+       SUM(CASE WHEN status IN ('ALLOWED', 'BLOCKED', 'QUEUED', 'RATE_LIMITED', 'WOULD_BLOCK', 'WOULD_REQUIRE_APPROVAL', 'WOULD_REDACT') AND NOT is_decision THEN 1 ELSE 0 END) AS total,
        SUM(CASE WHEN status IN ('WOULD_BLOCK', 'WOULD_REQUIRE_APPROVAL') THEN 1 ELSE 0 END) AS monitored,
        SUM(CASE WHEN status = 'BLOCKED' AND NOT is_decision THEN 1 ELSE 0 END) AS blocked,
        SUM(CASE WHEN status = 'RATE_LIMITED' THEN 1 ELSE 0 END) AS rate_limited,

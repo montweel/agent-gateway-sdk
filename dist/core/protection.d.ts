@@ -9,6 +9,8 @@ export interface ProtectionSummary {
     /** null = every workspace. */
     workspaceId: number | null;
     counts: Record<LogStatus, number>;
+    /** WOULD_* rows that report a finding in a response. Their requests have rows of their own. */
+    monitoredResponses: number;
     /** Sum of request amounts that were blocked or rejected (money an agent tried to move and could not). */
     moneyProtected: number;
     /** Sum of request amounts that went through (auto-allowed, approved, or forwarded in monitor mode). */

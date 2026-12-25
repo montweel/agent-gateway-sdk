@@ -14,6 +14,7 @@ export const LOG_TONES: Record<LogStatus, Tone> = {
   RESPONSE_SCRUBBED: 'amber',
   WOULD_BLOCK: 'dryRed',
   WOULD_REQUIRE_APPROVAL: 'dryAmber',
+  WOULD_REDACT: 'dryAmber',
   TOOL_EVENT: 'slate',
 }
 

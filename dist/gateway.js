@@ -1,6 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.parseSse = exports.gateToolCall = exports.startMcpStdioProxy = exports.createMcpHttpProxy = exports.canonicalJson = exports.scanDescriptor = exports.inspectMcpResult = exports.inspectResponseBody = exports.GENESIS_HASH = exports.computeRowHash = exports.featuresFor = exports.signLicenseV2 = exports.verifyLicenseKey = exports.applyPreset = exports.POLICY_PRESETS = exports.createRedactor = exports.readPersistedListenPort = exports.signWebhookBody = exports.validatePolicies = exports.evaluateRule = exports.createAgentGateway = void 0;
+exports.parseSse = exports.gateToolCall = exports.startMcpStdioProxy = exports.createMcpHttpProxy = exports.createWireScanner = exports.canonicalJson = exports.scanDescriptor = exports.inspectMcpResult = exports.inspectResponseBody = exports.GENESIS_HASH = exports.computeRowHash = exports.featuresFor = exports.signLicenseV2 = exports.verifyLicenseKey = exports.applyPreset = exports.POLICY_PRESETS = exports.createRedactor = exports.readPersistedListenPort = exports.signWebhookBody = exports.validatePolicies = exports.evaluateRule = exports.createAgentGateway = void 0;
 /**
  * agent-gateway-sdk: public entry point.
  *
@@ -63,6 +63,7 @@ Object.defineProperty(exports, "inspectResponseBody", { enumerable: true, get: f
 Object.defineProperty(exports, "inspectMcpResult", { enumerable: true, get: function () { return core_1.inspectMcpResult; } });
 Object.defineProperty(exports, "scanDescriptor", { enumerable: true, get: function () { return core_1.scanDescriptor; } });
 Object.defineProperty(exports, "canonicalJson", { enumerable: true, get: function () { return core_1.canonicalJson; } });
+Object.defineProperty(exports, "createWireScanner", { enumerable: true, get: function () { return core_1.createWireScanner; } });
 var mcpProxy_1 = require("./mcpProxy");
 Object.defineProperty(exports, "createMcpHttpProxy", { enumerable: true, get: function () { return mcpProxy_1.createMcpHttpProxy; } });
 Object.defineProperty(exports, "startMcpStdioProxy", { enumerable: true, get: function () { return mcpProxy_1.startMcpStdioProxy; } });

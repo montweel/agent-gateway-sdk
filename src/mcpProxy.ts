@@ -16,6 +16,10 @@
  * tool pinning and poisoning detection. Everything else (initialize, resources, prompts,
  * notifications, server->client messages) passes through untouched.
  *
+ * In-flight redaction (config.json "redaction") covers tools/call only: its arguments, and results and
+ * errors wherever they arrive. A result this proxy cannot match to a call (a batch, a replay on the GET
+ * stream) is recognised by its shape. resources/read, prompts/get and sampling are not scanned.
+ *
  * Refusals come back as a normal tool result with isError: true, so the model reads why the call
  * did not run instead of the client treating it as a transport failure. A call that needs
  * approval is held open until someone decides (or approvalWaitMs passes, then it expires and can
@@ -35,9 +39,10 @@ import readline from "readline";
 import { Readable } from "stream";
 import type { Writable } from "stream";
 import type { AgentGateway } from "./gateway";
-import type { ExecuteOutcome, ExecuteOverride, McpGuard, ToolsListRequest } from "./core/toolGuard";
+import type { ExecuteOutcome, ExecuteOverride, InboundInfo, McpGuard, ToolsListRequest } from "./core/toolGuard";
 import { AGENT_KEY_HEADER, AGENT_KEY_PREFIX, AGENT_REASON_HEADER, HOP_BY_HOP, JUSTIFICATION_HEADER, MAX_UPSTREAM_BYTES, NEVER_FORWARD, WORKSPACE_HEADER, WORKSPACE_KEY_PREFIX } from "./core/constants";
 import { readCapped, isTimeoutError } from "./core/proxy";
+import { PREVIEW_INPUT_CHARS } from "./core/approvals";
 import { httpServerId, stdioServerId, validServerId } from "./core/toolPins";
 import { justificationFromHeaders, justificationFromMcpMeta } from "./core/justification";
 
@@ -100,7 +105,8 @@ export function withArguments(msg: JsonRpcMessage, override: ExecuteOverride | u
 }
 
 export type GateOutcome<T> =
-  | { kind: "forward"; workspaceId: number; toolSchemaHash: string | null }
+  /** Send `message`: the call as it came, or with its arguments redacted. */
+  | { kind: "forward"; message: JsonRpcMessage; workspaceId: number; toolSchemaHash: string | null }
   | { kind: "respond"; message: JsonRpcMessage }
   | { kind: "executed"; value: T; workspaceId: number; toolSchemaHash: string | null };
 
@@ -137,7 +143,7 @@ export async function gateToolCall<T>(
 
   switch (verdict.decision) {
     case "ALLOW":
-      return { kind: "forward", workspaceId: verdict.workspaceId, toolSchemaHash: verdict.toolSchemaHash };
+      return { kind: "forward", message: withArguments(msg, verdict.redactedArguments && { arguments: verdict.redactedArguments }), workspaceId: verdict.workspaceId, toolSchemaHash: verdict.toolSchemaHash };
     case "BLOCK":
       return { kind: "respond", message: toolRefusal(id, `Blocked by the Mont gateway: ${verdict.reason}`, "BLOCK") };
     case "RATE_LIMITED":
@@ -152,7 +158,7 @@ export async function gateToolCall<T>(
         ? { serverId: caller.serverId, toolName: params.name, toolSchemaHash: verdict.toolSchemaHash, monitored: verdict.monitored }
         : undefined;
       const waited = await guard.awaitDecision(verdict.actionId, { timeoutMs: opts.approvalWaitMs, signal: opts.signal, tool }, (override) =>
-        executeLater(override, verdict.workspaceId, verdict.toolSchemaHash)
+        executeLater(override ?? (verdict.redactedArguments && { arguments: verdict.redactedArguments }), verdict.workspaceId, verdict.toolSchemaHash)
       );
       if (waited.status === "APPROVED") return { kind: "executed", value: waited.value, workspaceId: verdict.workspaceId, toolSchemaHash: verdict.toolSchemaHash };
       if (waited.status === "FAILED") {
@@ -174,14 +180,21 @@ export async function gateToolCall<T>(
   }
 }
 
-/** Applies the outbound response guard to the reply for one tools/call (null = not that call's reply). */
+/** Applies the outbound response guard and in-flight redaction to the reply for one tools/call. */
 export function guardToolReply(
   guard: McpGuard,
   m: JsonRpcMessage,
   callId: JsonRpcId,
   info: { toolName: string; workspaceId: number; callerIp: string; userAgent: string; toolSchemaHash?: string | null }
 ): JsonRpcMessage {
-  if (!isObject(m) || m.method !== undefined || m.id !== callId || m.result === undefined) return m;
+  if (!isObject(m) || m.method !== undefined || m.id !== callId) return m;
+  if (m.error !== undefined) {
+    // Error messages often quote what the server was working with.
+    const e = guard.redactInbound(info, m.error);
+    if (e.action === "block") return toolRefusal(callId, e.message ?? "Response Policy Violation.", "RESPONSE_BLOCKED");
+    if (e.action === "modified") m = { ...m, error: e.result };
+  }
+  if (m.result === undefined) return m;
   const v = guard.inspectResult(info, m.result);
   if (v.action === "block") return toolRefusal(callId, v.message ?? "Response Policy Violation.", "RESPONSE_BLOCKED");
   if (v.action === "modified") return { ...m, result: v.result };
@@ -194,19 +207,32 @@ export function guardToolReply(
  */
 const carriesToolList = (m: unknown): m is JsonRpcMessage & { result: { tools: unknown[] } } => isObject(m) && isObject(m.result) && Array.isArray(m.result.tools);
 
+/** A tool result by its shape, for the same reason. */
+const carriesToolResult = (m: unknown): m is JsonRpcMessage & { result: Record<string, unknown> } =>
+  isObject(m) && m.method === undefined && isObject(m.result) && (Array.isArray(m.result.content) || m.result.structuredContent !== undefined);
+
 /**
- * Pins and scans the tool lists in one parsed payload (a message or a batch). Resolves with the same
+ * Pins and scans the tool lists in one parsed payload (a message or a batch), and redacts tool results
+ * that are not the answer to `exceptId` (that one goes through guardToolReply). Resolves with the same
  * object when there is none. `exceptId` is a tools/call being answered: its result is not a list.
  * A list that cannot be checked becomes a JSON-RPC error: it is never forwarded unchecked.
  */
-async function checkToolLists(guard: McpGuard, req: ToolsListRequest, parsed: unknown, exceptId?: JsonRpcId): Promise<unknown> {
-  if (Array.isArray(parsed)) {
-    if (!parsed.some(carriesToolList)) return parsed;
+async function checkToolLists(guard: McpGuard, req: ToolsListRequest, message: unknown, exceptId?: JsonRpcId): Promise<unknown> {
+  if (Array.isArray(message)) {
+    const batch: unknown[] = message;
+    if (!batch.some((m) => carriesToolList(m) || carriesToolResult(m))) return batch;
     const all: unknown[] = [];
-    for (const m of parsed) all.push(await checkToolLists(guard, req, m, exceptId));
-    return all;
+    for (const m of batch) all.push(await checkToolLists(guard, req, m, exceptId));
+    return all.some((m, i) => m !== batch[i]) ? all : batch;
   }
-  if (!carriesToolList(parsed) || (exceptId !== undefined && exceptId !== null && parsed.id === exceptId)) return parsed;
+  const answersCall = (m: JsonRpcMessage): boolean => exceptId !== undefined && exceptId !== null && m.id === exceptId;
+  if (carriesToolResult(message) && !answersCall(message)) {
+    const v = guard.redactInbound({ toolName: null, callerIp: req.caller.ip, userAgent: req.caller.userAgent }, message.result);
+    if (v.action === "block") return toolRefusal(message.id ?? null, v.message ?? "Response Policy Violation.", "RESPONSE_BLOCKED");
+    if (v.action === "modified") message = { ...message, result: v.result };
+  }
+  const parsed: unknown = message;
+  if (!carriesToolList(parsed) || answersCall(parsed)) return parsed;
   try {
     return { ...parsed, result: await guard.inspectToolsList(req, parsed.result) };
   } catch (err) {
@@ -386,11 +412,16 @@ function headerOf(r: UpstreamReply, name: string): string {
   return r.headers.find(([k]) => k.toLowerCase() === name)?.[1] ?? "";
 }
 
-/** Rewrites an upstream reply so the result of `callId` passes the response guard. */
-function guardReply(guard: McpGuard, r: UpstreamReply, callId: JsonRpcId, info: { toolName: string; workspaceId: number; callerIp: string; userAgent: string; toolSchemaHash: string | null }): UpstreamReply {
+/** Rewrites an upstream reply so the result of `callId` passes the response guard and redaction. */
+function guardReply(guard: McpGuard, r: UpstreamReply, callId: JsonRpcId, info: InboundInfo & { toolName: string; workspaceId: number }): UpstreamReply {
   const ct = headerOf(r, "content-type");
   const text = r.payload.toString("utf8");
   const rewrite = (m: unknown): unknown => (isObject(m) ? guardToolReply(guard, m as JsonRpcMessage, callId, info) : m);
+  /** Not JSON (an error page, for example): redacted as text. */
+  const asText = (s: string): string => {
+    const v = guard.redactInbound(info, s);
+    return v.action === "block" ? JSON.stringify(toolRefusal(callId, v.message ?? "Response Policy Violation.", "RESPONSE_BLOCKED")) : (v.result as string);
+  };
   if (/text\/event-stream/i.test(ct)) {
     let changed = false;
     const events = parseSse(text).map((e) => {
@@ -401,19 +432,21 @@ function guardReply(guard: McpGuard, r: UpstreamReply, callId: JsonRpcId, info: 
         if (data !== JSON.stringify(parsed)) changed = true;
         return { ...e, data };
       } catch {
-        return e;
+        const data = asText(e.data);
+        if (data !== e.data) changed = true;
+        return { ...e, data };
       }
     });
     return changed ? { ...r, payload: Buffer.from(events.map(formatSse).join(""), "utf8") } : r;
   }
-  if (!/json/i.test(ct)) return r;
   try {
-    const parsed = JSON.parse(text) as unknown;
+    const parsed = JSON.parse(text) as unknown; // whatever the content type says, see checkReplyLists
     const next = Array.isArray(parsed) ? parsed.map(rewrite) : rewrite(parsed);
     const out = JSON.stringify(next);
     return out === JSON.stringify(parsed) ? r : { ...r, payload: Buffer.from(out, "utf8") };
   } catch {
-    return r;
+    const out = asText(text);
+    return out === text ? r : { ...r, payload: Buffer.from(out, "utf8") };
   }
 }
 
@@ -514,7 +547,7 @@ export function createMcpHttpProxy(gateway: AgentGateway, opts: McpHttpProxyOpti
     const outcome = await gateToolCall<UpstreamReply>(gateway.mcp, msg, caller, { approvalWaitMs: waitMs, signal }, async (override) => {
       try {
         const reply = await post(makeHeaders(), withArguments(msg, override));
-        return { ok: reply.status < 400, preview: `${reply.status} ${reply.payload.toString("utf8").slice(0, 400)}`, value: reply };
+        return { ok: reply.status < 400, preview: `${reply.status} ${reply.payload.toString("utf8").slice(0, PREVIEW_INPUT_CHARS)}`, value: reply };
       } catch (err) {
         const message = isTimeoutError(err) ? "the MCP server did not respond in time" : "the MCP server could not be reached";
         return {
@@ -526,7 +559,7 @@ export function createMcpHttpProxy(gateway: AgentGateway, opts: McpHttpProxyOpti
     });
     if (outcome.kind === "respond") return { message: outcome.message };
     const info = { toolName, workspaceId: outcome.workspaceId, callerIp: caller.ip, userAgent: caller.userAgent, toolSchemaHash: outcome.toolSchemaHash };
-    const reply = outcome.kind === "executed" ? outcome.value : await post(makeHeaders(), msg);
+    const reply = outcome.kind === "executed" ? outcome.value : await post(makeHeaders(), outcome.message);
     // The reply's event stream may carry other messages than the tool's result.
     const checked = await checkReplyLists(gateway.mcp, { serverId, caller, workspace: caller.workspace }, reply, callId);
     return { reply: guardReply(gateway.mcp, checked, callId, info) };
@@ -887,7 +920,7 @@ export function startMcpStdioProxy(gateway: AgentGateway, opts: McpStdioProxyOpt
     let m: JsonRpcMessage | null = null;
     try {
       const parsed = JSON.parse(line.replace(/^\uFEFF/, "")) as unknown;
-      if (Array.isArray(parsed) ? parsed.some(carriesToolList) : carriesToolList(parsed) && !callingTool(parsed.id)) {
+      if (Array.isArray(parsed) ? parsed.some((x) => carriesToolList(x) || carriesToolResult(x)) : (carriesToolList(parsed) || carriesToolResult(parsed)) && !callingTool((parsed as JsonRpcMessage).id)) {
         const req: ToolsListRequest = { serverId, caller: { ip: "stdio", userAgent: clientName, agentKey: opts.agentKey ?? null }, workspace: opts.workspace ?? null };
         lists = lists.then(async () => {
           output.write(`${JSON.stringify(await checkToolLists(gateway.mcp, req, parsed))}\n`);
@@ -943,7 +976,7 @@ export function startMcpStdioProxy(gateway: AgentGateway, opts: McpStdioProxyOpt
         awaiting.set(key, (m) => {
           clearTimeout(timer);
           const failed = m.error !== undefined || (isObject(m.result) && m.result.isError === true);
-          resolve({ ok: !failed, preview: JSON.stringify(m.result ?? m.error).slice(0, 400), value: null });
+          resolve({ ok: !failed, preview: JSON.stringify(m.result ?? m.error).slice(0, PREVIEW_INPUT_CHARS), value: null });
         });
         guarded.set(key, { toolName, workspaceId, toolSchemaHash });
         toServer(withArguments(msg, override));
@@ -951,7 +984,7 @@ export function startMcpStdioProxy(gateway: AgentGateway, opts: McpStdioProxyOpt
     });
     if (outcome.kind === "forward") {
       guarded.set(key, { toolName, workspaceId: outcome.workspaceId, toolSchemaHash: outcome.toolSchemaHash });
-      toServer(msg);
+      toServer(outcome.message);
     } else if (outcome.kind === "respond") toClient(outcome.message);
     // "executed": the server's own (guarded) response has already been passed through.
   }
@@ -988,7 +1021,7 @@ export function startMcpStdioProxy(gateway: AgentGateway, opts: McpStdioProxyOpt
     const msg = parsed as JsonRpcMessage;
     if (msg.method === "initialize" && isObject(msg.params) && isObject(msg.params.clientInfo)) {
       const ci = msg.params.clientInfo;
-      if (typeof ci.name === "string") clientName = `${ci.name}${typeof ci.version === "string" ? `/${ci.version}` : ""} (mcp stdio)`.slice(0, 200);
+      if (typeof ci.name === "string") clientName = `${ci.name}${typeof ci.version === "string" ? `/${ci.version}` : ""} (mcp stdio)`.slice(0, 4096); // cut again after redaction, where it is stored
     }
     if (isToolsCall(msg)) {
       if (msg.id === undefined) {

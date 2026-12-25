@@ -32,6 +32,10 @@ exports.startMcpStdioProxy = startMcpStdioProxy;
  * tool pinning and poisoning detection. Everything else (initialize, resources, prompts,
  * notifications, server->client messages) passes through untouched.
  *
+ * In-flight redaction (config.json "redaction") covers tools/call only: its arguments, and results and
+ * errors wherever they arrive. A result this proxy cannot match to a call (a batch, a replay on the GET
+ * stream) is recognised by its shape. resources/read, prompts/get and sampling are not scanned.
+ *
  * Refusals come back as a normal tool result with isError: true, so the model reads why the call
  * did not run instead of the client treating it as a transport failure. A call that needs
  * approval is held open until someone decides (or approvalWaitMs passes, then it expires and can
@@ -50,6 +54,7 @@ const readline_1 = __importDefault(require("readline"));
 const stream_1 = require("stream");
 const constants_1 = require("./core/constants");
 const proxy_1 = require("./core/proxy");
+const approvals_1 = require("./core/approvals");
 const toolPins_1 = require("./core/toolPins");
 const justification_1 = require("./core/justification");
 exports.DEFAULT_APPROVAL_WAIT_MS = 5 * 60000;
@@ -107,7 +112,7 @@ async function gateToolCall(guard, msg, caller, opts, executeLater) {
     });
     switch (verdict.decision) {
         case "ALLOW":
-            return { kind: "forward", workspaceId: verdict.workspaceId, toolSchemaHash: verdict.toolSchemaHash };
+            return { kind: "forward", message: withArguments(msg, verdict.redactedArguments && { arguments: verdict.redactedArguments }), workspaceId: verdict.workspaceId, toolSchemaHash: verdict.toolSchemaHash };
         case "BLOCK":
             return { kind: "respond", message: toolRefusal(id, `Blocked by the Mont gateway: ${verdict.reason}`, "BLOCK") };
         case "RATE_LIMITED":
@@ -121,7 +126,7 @@ async function gateToolCall(guard, msg, caller, opts, executeLater) {
             const tool = caller.serverId
                 ? { serverId: caller.serverId, toolName: params.name, toolSchemaHash: verdict.toolSchemaHash, monitored: verdict.monitored }
                 : undefined;
-            const waited = await guard.awaitDecision(verdict.actionId, { timeoutMs: opts.approvalWaitMs, signal: opts.signal, tool }, (override) => executeLater(override, verdict.workspaceId, verdict.toolSchemaHash));
+            const waited = await guard.awaitDecision(verdict.actionId, { timeoutMs: opts.approvalWaitMs, signal: opts.signal, tool }, (override) => executeLater(override ?? (verdict.redactedArguments && { arguments: verdict.redactedArguments }), verdict.workspaceId, verdict.toolSchemaHash));
             if (waited.status === "APPROVED")
                 return { kind: "executed", value: waited.value, workspaceId: verdict.workspaceId, toolSchemaHash: verdict.toolSchemaHash };
             if (waited.status === "FAILED") {
@@ -138,9 +143,19 @@ async function gateToolCall(guard, msg, caller, opts, executeLater) {
         }
     }
 }
-/** Applies the outbound response guard to the reply for one tools/call (null = not that call's reply). */
+/** Applies the outbound response guard and in-flight redaction to the reply for one tools/call. */
 function guardToolReply(guard, m, callId, info) {
-    if (!isObject(m) || m.method !== undefined || m.id !== callId || m.result === undefined)
+    if (!isObject(m) || m.method !== undefined || m.id !== callId)
+        return m;
+    if (m.error !== undefined) {
+        // Error messages often quote what the server was working with.
+        const e = guard.redactInbound(info, m.error);
+        if (e.action === "block")
+            return toolRefusal(callId, e.message ?? "Response Policy Violation.", "RESPONSE_BLOCKED");
+        if (e.action === "modified")
+            m = { ...m, error: e.result };
+    }
+    if (m.result === undefined)
         return m;
     const v = guard.inspectResult(info, m.result);
     if (v.action === "block")
@@ -154,21 +169,34 @@ function guardToolReply(guard, m, callId, info) {
  * replay an answer on another stream, and the client would still take it as its tool list.
  */
 const carriesToolList = (m) => isObject(m) && isObject(m.result) && Array.isArray(m.result.tools);
+/** A tool result by its shape, for the same reason. */
+const carriesToolResult = (m) => isObject(m) && m.method === undefined && isObject(m.result) && (Array.isArray(m.result.content) || m.result.structuredContent !== undefined);
 /**
- * Pins and scans the tool lists in one parsed payload (a message or a batch). Resolves with the same
+ * Pins and scans the tool lists in one parsed payload (a message or a batch), and redacts tool results
+ * that are not the answer to `exceptId` (that one goes through guardToolReply). Resolves with the same
  * object when there is none. `exceptId` is a tools/call being answered: its result is not a list.
  * A list that cannot be checked becomes a JSON-RPC error: it is never forwarded unchecked.
  */
-async function checkToolLists(guard, req, parsed, exceptId) {
-    if (Array.isArray(parsed)) {
-        if (!parsed.some(carriesToolList))
-            return parsed;
+async function checkToolLists(guard, req, message, exceptId) {
+    if (Array.isArray(message)) {
+        const batch = message;
+        if (!batch.some((m) => carriesToolList(m) || carriesToolResult(m)))
+            return batch;
         const all = [];
-        for (const m of parsed)
+        for (const m of batch)
             all.push(await checkToolLists(guard, req, m, exceptId));
-        return all;
+        return all.some((m, i) => m !== batch[i]) ? all : batch;
     }
-    if (!carriesToolList(parsed) || (exceptId !== undefined && exceptId !== null && parsed.id === exceptId))
+    const answersCall = (m) => exceptId !== undefined && exceptId !== null && m.id === exceptId;
+    if (carriesToolResult(message) && !answersCall(message)) {
+        const v = guard.redactInbound({ toolName: null, callerIp: req.caller.ip, userAgent: req.caller.userAgent }, message.result);
+        if (v.action === "block")
+            return toolRefusal(message.id ?? null, v.message ?? "Response Policy Violation.", "RESPONSE_BLOCKED");
+        if (v.action === "modified")
+            message = { ...message, result: v.result };
+    }
+    const parsed = message;
+    if (!carriesToolList(parsed) || answersCall(parsed))
         return parsed;
     try {
         return { ...parsed, result: await guard.inspectToolsList(req, parsed.result) };
@@ -325,11 +353,16 @@ function sendRpc(res, message, status = 200) {
 function headerOf(r, name) {
     return r.headers.find(([k]) => k.toLowerCase() === name)?.[1] ?? "";
 }
-/** Rewrites an upstream reply so the result of `callId` passes the response guard. */
+/** Rewrites an upstream reply so the result of `callId` passes the response guard and redaction. */
 function guardReply(guard, r, callId, info) {
     const ct = headerOf(r, "content-type");
     const text = r.payload.toString("utf8");
     const rewrite = (m) => (isObject(m) ? guardToolReply(guard, m, callId, info) : m);
+    /** Not JSON (an error page, for example): redacted as text. */
+    const asText = (s) => {
+        const v = guard.redactInbound(info, s);
+        return v.action === "block" ? JSON.stringify(toolRefusal(callId, v.message ?? "Response Policy Violation.", "RESPONSE_BLOCKED")) : v.result;
+    };
     if (/text\/event-stream/i.test(ct)) {
         let changed = false;
         const events = parseSse(text).map((e) => {
@@ -342,21 +375,23 @@ function guardReply(guard, r, callId, info) {
                 return { ...e, data };
             }
             catch {
-                return e;
+                const data = asText(e.data);
+                if (data !== e.data)
+                    changed = true;
+                return { ...e, data };
             }
         });
         return changed ? { ...r, payload: Buffer.from(events.map(formatSse).join(""), "utf8") } : r;
     }
-    if (!/json/i.test(ct))
-        return r;
     try {
-        const parsed = JSON.parse(text);
+        const parsed = JSON.parse(text); // whatever the content type says, see checkReplyLists
         const next = Array.isArray(parsed) ? parsed.map(rewrite) : rewrite(parsed);
         const out = JSON.stringify(next);
         return out === JSON.stringify(parsed) ? r : { ...r, payload: Buffer.from(out, "utf8") };
     }
     catch {
-        return r;
+        const out = asText(text);
+        return out === text ? r : { ...r, payload: Buffer.from(out, "utf8") };
     }
 }
 /** Rewrites an upstream reply so every tool list in it is checked. The reply is untouched when it has none. */
@@ -437,7 +472,7 @@ function createMcpHttpProxy(gateway, opts) {
         const outcome = await gateToolCall(gateway.mcp, msg, caller, { approvalWaitMs: waitMs, signal }, async (override) => {
             try {
                 const reply = await post(makeHeaders(), withArguments(msg, override));
-                return { ok: reply.status < 400, preview: `${reply.status} ${reply.payload.toString("utf8").slice(0, 400)}`, value: reply };
+                return { ok: reply.status < 400, preview: `${reply.status} ${reply.payload.toString("utf8").slice(0, approvals_1.PREVIEW_INPUT_CHARS)}`, value: reply };
             }
             catch (err) {
                 const message = (0, proxy_1.isTimeoutError)(err) ? "the MCP server did not respond in time" : "the MCP server could not be reached";
@@ -451,7 +486,7 @@ function createMcpHttpProxy(gateway, opts) {
         if (outcome.kind === "respond")
             return { message: outcome.message };
         const info = { toolName, workspaceId: outcome.workspaceId, callerIp: caller.ip, userAgent: caller.userAgent, toolSchemaHash: outcome.toolSchemaHash };
-        const reply = outcome.kind === "executed" ? outcome.value : await post(makeHeaders(), msg);
+        const reply = outcome.kind === "executed" ? outcome.value : await post(makeHeaders(), outcome.message);
         // The reply's event stream may carry other messages than the tool's result.
         const checked = await checkReplyLists(gateway.mcp, { serverId, caller, workspace: caller.workspace }, reply, callId);
         return { reply: guardReply(gateway.mcp, checked, callId, info) };
@@ -788,7 +823,7 @@ function startMcpStdioProxy(gateway, opts) {
         let m = null;
         try {
             const parsed = JSON.parse(line.replace(/^\uFEFF/, ""));
-            if (Array.isArray(parsed) ? parsed.some(carriesToolList) : carriesToolList(parsed) && !callingTool(parsed.id)) {
+            if (Array.isArray(parsed) ? parsed.some((x) => carriesToolList(x) || carriesToolResult(x)) : (carriesToolList(parsed) || carriesToolResult(parsed)) && !callingTool(parsed.id)) {
                 const req = { serverId, caller: { ip: "stdio", userAgent: clientName, agentKey: opts.agentKey ?? null }, workspace: opts.workspace ?? null };
                 lists = lists.then(async () => {
                     output.write(`${JSON.stringify(await checkToolLists(gateway.mcp, req, parsed))}\n`);
@@ -845,7 +880,7 @@ function startMcpStdioProxy(gateway, opts) {
                 awaiting.set(key, (m) => {
                     clearTimeout(timer);
                     const failed = m.error !== undefined || (isObject(m.result) && m.result.isError === true);
-                    resolve({ ok: !failed, preview: JSON.stringify(m.result ?? m.error).slice(0, 400), value: null });
+                    resolve({ ok: !failed, preview: JSON.stringify(m.result ?? m.error).slice(0, approvals_1.PREVIEW_INPUT_CHARS), value: null });
                 });
                 guarded.set(key, { toolName, workspaceId, toolSchemaHash });
                 toServer(withArguments(msg, override));
@@ -853,7 +888,7 @@ function startMcpStdioProxy(gateway, opts) {
         });
         if (outcome.kind === "forward") {
             guarded.set(key, { toolName, workspaceId: outcome.workspaceId, toolSchemaHash: outcome.toolSchemaHash });
-            toServer(msg);
+            toServer(outcome.message);
         }
         else if (outcome.kind === "respond")
             toClient(outcome.message);
@@ -893,7 +928,7 @@ function startMcpStdioProxy(gateway, opts) {
         if (msg.method === "initialize" && isObject(msg.params) && isObject(msg.params.clientInfo)) {
             const ci = msg.params.clientInfo;
             if (typeof ci.name === "string")
-                clientName = `${ci.name}${typeof ci.version === "string" ? `/${ci.version}` : ""} (mcp stdio)`.slice(0, 200);
+                clientName = `${ci.name}${typeof ci.version === "string" ? `/${ci.version}` : ""} (mcp stdio)`.slice(0, 4096); // cut again after redaction, where it is stored
         }
         if (isToolsCall(msg)) {
             if (msg.id === undefined) {

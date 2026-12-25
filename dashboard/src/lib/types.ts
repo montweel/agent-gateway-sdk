@@ -11,8 +11,18 @@ export type LogStatus =
   /** Monitor mode (dry run): forwarded, although a rule would have blocked / held it. */
   | 'WOULD_BLOCK'
   | 'WOULD_REQUIRE_APPROVAL'
+  /** Redaction dry run: sensitive data was found and went through unchanged. */
+  | 'WOULD_REDACT'
   /** Not a request: an MCP tool definition was pinned, changed, flagged, quarantined or approved. */
   | 'TOOL_EVENT'
+/** In-flight redaction: what was found and where. The values themselves are never recorded. */
+export interface RedactionRecord {
+  direction: 'inbound' | 'outbound'
+  action: 'redacted' | 'blocked' | 'would_redact' | 'would_block'
+  findings: { detector: string; path: string; count: number }[]
+  /** Why the payload could not be scanned. */
+  problem?: string
+}
 /** 'monitor' = dry run: rules are evaluated and logged, but requests are forwarded. */
 export type PolicyMode = 'enforce' | 'monitor'
 export type ApprovalStatus = 'PENDING' | 'EXECUTING' | 'APPROVED' | 'REJECTED' | 'FAILED' | 'EXPIRED'
@@ -122,6 +132,8 @@ export interface ProtectionSummary {
   windowHours: number
   since: string
   counts: Record<LogStatus, number>
+  /** WOULD_* rows about a response; the requests have rows of their own. */
+  monitoredResponses?: number
   moneyProtected: number
   moneyExecuted: number
   pending: number
@@ -156,6 +168,7 @@ export interface LogRow {
   policy_mode?: PolicyMode | null
   /** MCP: SHA-256 of the tool definition that was active. */
   tool_schema_hash?: string | null
+  redaction?: RedactionRecord | null
   original_payload?: string | null
   modified_payload?: string | null
   row_hash?: string | null
@@ -212,6 +225,7 @@ export interface HourlyBucket {
   RESPONSE_SCRUBBED?: number
   WOULD_BLOCK?: number
   WOULD_REQUIRE_APPROVAL?: number
+  WOULD_REDACT?: number
   total: number
 }
 
@@ -281,6 +295,8 @@ export function isProRequired(data: unknown): data is ProRequiredResponse {
 }
 
 export interface AnalyticsResponse {
+  /** WOULD_* rows about a response; the requests have rows of their own. */
+  monitoredResponses?: number
   /** Set when the 7-day window was requested without Pro; the data is the 24h window. */
   proRequired?: boolean
   statusTotals: { status: LogStatus; count: number }[]

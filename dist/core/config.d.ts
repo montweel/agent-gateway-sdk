@@ -1,4 +1,4 @@
-import type { AgentGatewayOptions, GatewayConfig, McpSecurityConfig } from "./types";
+import type { AgentGatewayOptions, GatewayConfig, McpSecurityConfig, RedactionConfig } from "./types";
 export interface ConfigStore {
     /** Cached; re-read only when config.json changes on disk. Returns a fresh copy. */
     load(): GatewayConfig;
@@ -26,6 +26,15 @@ export declare function cleanRedactKeys(value: unknown): string[] | null;
  */
 export declare function parseMcpSecurity(value: unknown, base?: McpSecurityConfig): {
     config: McpSecurityConfig;
+    problems: string[];
+};
+/**
+ * config.json "redaction" over `base`. A missing key keeps the base value. An invalid one is listed in
+ * `problems` and replaced by the choice that protects more: on rather than off, "redact" for an unknown
+ * action. An unusable pattern is left out while everything else keeps working.
+ */
+export declare function parseRedaction(value: unknown, base?: RedactionConfig): {
+    config: RedactionConfig;
     problems: string[];
 };
 export declare function createConfigStore(configPath: string, options: AgentGatewayOptions): ConfigStore;

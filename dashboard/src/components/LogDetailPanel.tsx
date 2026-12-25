@@ -35,6 +35,13 @@ function Pill({ tone, title, children }: { tone: 'emerald' | 'amber'; title: str
   )
 }
 
+const REDACTION_TITLES = {
+  redacted: 'Sensitive data masked',
+  blocked: 'Blocked by in-flight redaction',
+  would_redact: 'Dry run: sensitive data left unmasked',
+  would_block: 'Dry run: would have been blocked',
+} as const
+
 /** The approval column: who approved / rejected this row, or what happened to the held request. */
 function approvalField(d: LogDetail): { label: string; value: ReactNode } {
   // Rows decided before attribution existed carry the decider only in user_agent ("decided_by:<actor>").
@@ -157,12 +164,31 @@ export function LogDetailPanel({ id }: { id: number }) {
         <p className="rounded-md border border-dashed border-orange-400 bg-orange-50 px-3 py-2 text-xs text-orange-950">
           <strong>Policy mode: monitor (dry run).</strong>{' '}
           {detail.status === 'WOULD_BLOCK'
-            ? 'This request was forwarded. Enforced, it would have been blocked'
+            ? `This ${detail.redaction?.direction === 'inbound' ? 'response' : 'request'} was forwarded. Enforced, it would have been blocked`
             : detail.status === 'WOULD_REQUIRE_APPROVAL'
               ? 'This request was forwarded. Enforced, it would have waited for approval'
-              : 'This request would have been allowed in enforce mode too'}
+              : detail.status === 'WOULD_REDACT'
+                ? 'Sensitive data went through unchanged. Enforced, it would have been masked'
+                : 'This request would have been allowed in enforce mode too'}
           {detail.detail && detail.status.startsWith('WOULD_') ? <>: <span className="break-all font-mono">{detail.detail}</span></> : '.'}
         </p>
+      )}
+
+      {detail.redaction && (
+        <section className="min-w-0 rounded-md border border-teal-200 bg-teal-50 px-3 py-2 text-xs text-teal-950">
+          <h4 className="font-semibold">
+            {REDACTION_TITLES[detail.redaction.action]} ({detail.redaction.direction === 'inbound' ? 'response' : 'request'})
+          </h4>
+          {detail.redaction.problem && <p className="mt-1 break-words">Not scanned: {detail.redaction.problem}</p>}
+          <ul className="mt-1 space-y-0.5">
+            {detail.redaction.findings.map((f) => (
+              <li key={`${f.detector} ${f.path}`} className="break-all">
+                {f.count} × <span className="font-semibold">{f.detector}</span> at <span className="font-mono">{f.path}</span>
+              </li>
+            ))}
+          </ul>
+          <p className="mt-1 text-teal-800">The values are never recorded.</p>
+        </section>
       )}
 
       <div className="grid min-w-0 gap-4 lg:grid-cols-2">

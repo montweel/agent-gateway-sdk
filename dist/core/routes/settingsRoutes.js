@@ -148,6 +148,14 @@ function registerSettingsRoutes(router, ctx) {
             }
             updated.mcpSecurity = parsed.config;
         }
+        if (input.redaction !== undefined) {
+            const parsed = (0, config_1.parseRedaction)(input.redaction, current.redaction); // omitted keys keep their value
+            if (parsed.problems.length) {
+                (0, utils_1.sendError)(res, 400, "Bad Request", `${parsed.problems.join("; ")}.`);
+                return;
+            }
+            updated.redaction = parsed.config;
+        }
         // Trusted Identity Proxy (SSO) is a Pro feature. Re-saving an unchanged SSO setup
         // (the dashboard form always sends every field) stays allowed so a lapsed license
         // never blocks ordinary settings changes.

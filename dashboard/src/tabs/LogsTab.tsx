@@ -21,6 +21,8 @@ import { ProBadge } from '../components/LicenseCard'
  * `unknown=1` filter matches the same rows.
  */
 const UNKNOWN_DETAILS = new Set(['default-deny', 'mcp default-deny'])
+const REDACTION_LABELS = { redacted: 'redacted', blocked: 'sensitive data blocked', would_redact: 'would redact', would_block: 'would block data' } as const
+
 const isUnknownEndpoint = (log: LogRow): boolean => (log.status === 'BLOCKED' || log.status === 'WOULD_BLOCK') && UNKNOWN_DETAILS.has(log.detail ?? '')
 
 /** Filters another tab can open the Audit Logs with (e.g. a row in Analytics). */
@@ -332,6 +334,7 @@ export function LogsTab({
               <option value="RESPONSE_SCRUBBED">RESPONSE SCRUBBED</option>
               <option value="WOULD_BLOCK">WOULD BLOCK (monitor)</option>
               <option value="WOULD_REQUIRE_APPROVAL">WOULD REQUIRE APPROVAL (monitor)</option>
+              <option value="WOULD_REDACT">WOULD REDACT (monitor)</option>
               <option value="TOOL_EVENT">TOOL EVENT (MCP definitions)</option>
             </select>
           </label>
@@ -549,6 +552,14 @@ export function LogsTab({
                               title="Decided in monitor mode (dry run): the request was forwarded whatever the rules said"
                             >
                               monitor
+                            </span>
+                          )}
+                          {log.redaction && (
+                            <span
+                              className="rounded-md bg-teal-100 px-1.5 py-0.5 text-xs font-semibold text-teal-900"
+                              title={log.redaction.findings.map((f) => `${f.count} × ${f.detector} at ${f.path}`).join('\n') || log.redaction.problem}
+                            >
+                              {REDACTION_LABELS[log.redaction.action]} · {log.redaction.direction}
                             </span>
                           )}
                           {log.shadow && !log.status.startsWith('WOULD_') && (

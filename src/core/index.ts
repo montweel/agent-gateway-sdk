@@ -20,6 +20,10 @@
  *   policyMode.ts   v2.3 enforce / monitor (dry run) mode, gateway-wide and per rule
  *   toolPins.ts     v2.3 MCP tool pinning (rug-pull detection): pins, verdicts, diffs, approval
  *   toolScanner.ts  v2.3 static tool-poisoning scanner
+ *   wireRedactor.ts v2.3 in-flight redaction: detectors and the JSON / text / event-stream scanner
+ *   wireDlp.ts      v2.3 in-flight redaction: settings, verdicts, audit records, body decoding
+ *   httpRedaction.ts v2.3 in-flight redaction of HTTP requests and responses
+ *   hostResponse.ts holds back / watches the host app's response in middleware mode
  *   policy.ts       deterministic payload policy engine (body/query/headers tiers)
  *   approvals.ts    approval state machine, replay, revoke & block, rollback webhook
  *   approvalSigning.ts  HMAC-SHA256 one-click approval links
@@ -68,6 +72,7 @@ import { createDiscoveryRouter } from "./discovery";
 import { createWorkspaceStore } from "./workspaces";
 import { createAuditLedger } from "./auditLedger";
 import { createToolPins } from "./toolPins";
+import { createWireDlp, storageRedactor } from "./wireDlp";
 import { createPolicyModeResolver, monitorBanner, rulesWithMode } from "./policyMode";
 
 export type {
@@ -81,6 +86,9 @@ export type {
   PolicyMode,
   PolicyOperator,
   PolicyTier,
+  RedactionConfig,
+  RedactionDetectors,
+  RedactionPattern,
   Rule,
   RuleMode,
   Rules,
@@ -103,6 +111,8 @@ export { inspectResponseBody, inspectMcpResult } from "./responseGuard";
 export { scanDescriptor } from "./toolScanner";
 export type { Finding } from "./toolScanner";
 export { canonicalJson } from "./toolPins";
+export { createWireScanner } from "./wireRedactor";
+export type { WireFinding, WireScan, WireScanner } from "./wireRedactor";
 
 export function createAgentGateway(options: AgentGatewayOptions = {}): AgentGateway {
   const port = options.port ?? 3000;
@@ -136,7 +146,8 @@ export function createAgentGateway(options: AgentGatewayOptions = {}): AgentGate
   let redactKeysSource = "";
   let redactKeySet: ReadonlySet<string> = new Set();
   let redactKeysCheckedAt = 0;
-  const redactor = createRedactor(
+  const dlp = createWireDlp(config, policyMode);
+  const baseRedactor = createRedactor(
     () => settings.privacy(),
     () => {
       const now = Date.now();
@@ -151,6 +162,7 @@ export function createAgentGateway(options: AgentGatewayOptions = {}): AgentGate
       return redactKeySet;
     }
   );
+  const redactor = storageRedactor(baseRedactor, dlp.storage);
   const endpoints = {
     telegramApiBase: (options.telegramApiBase ?? "https://api.telegram.org").replace(/\/+$/, ""),
     slackApiBase: (options.slackApiBase ?? "https://slack.com/api").replace(/\/+$/, ""),
@@ -223,6 +235,10 @@ export function createAgentGateway(options: AgentGatewayOptions = {}): AgentGate
       workspaces.list().flatMap((ws) => rulesWithMode(workspaces.rules(ws.id), mode).map((k) => (ws.isDefault ? k : `[${ws.slug}] ${k}`)));
     const banner = monitorBanner(policyMode.global(), keysWithMode("monitor"), keysWithMode("enforce"));
     if (banner) console.warn(banner);
+    if (cfg.redaction.enabled) {
+      const on = [cfg.redaction.directions.outbound && "outbound", cfg.redaction.directions.inbound && "inbound"].filter(Boolean).join(" + ") || "no direction";
+      console.warn(`[agent-gateway] In-flight redaction is on: ${on}, action "${cfg.redaction.action}".`);
+    }
     if (cfg.requireAgentApiKey) {
       console.log("[agent-gateway] Agent API keys are required for /api/* requests.");
     }
@@ -250,6 +266,7 @@ export function createAgentGateway(options: AgentGatewayOptions = {}): AgentGate
     blocklist,
     notifier,
     redactor,
+    dlp,
     mcpWaiters: new Map(),
     instanceId,
     emergency,

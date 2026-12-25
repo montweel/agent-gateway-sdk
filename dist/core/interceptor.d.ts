@@ -20,12 +20,13 @@ export declare function splitCredentials(req: Request): {
  *   5. kill-switch           (403 for blocked agent keys / IPs)
  *   6. JSON body parsing     (1 MB cap)
  *   7. rule + payload policy (default deny) -> shadow / operating mode / budgets & dedupe
- *                            -> block / queue for approval / allow
- *   8. response guard        (optional: bulk-dump and secret breaker on what comes back)
+ *                            -> block / in-flight redaction (optional) / queue for approval / allow
+ *   8. response guard, then in-flight redaction of the response (both optional)
  *
  * MONITOR MODE (policyMode.ts) changes the outcome of steps 3 and 7 only: what they would refuse or
  * hold is forwarded and audited as WOULD_BLOCK / WOULD_REQUIRE_APPROVAL. Lockdown, approval-only
- * mode, steps 1, 2, 4, 5, 6 and 8, and the contract below apply unchanged.
+ * mode, steps 1, 2, 4, 5, 6, the response guard and the contract below apply unchanged. In-flight
+ * redaction only logs what it would do.
  *
  * FAIL-CLOSED CONTRACT. A request is forwarded (next() or the upstream proxy) only after
  * every step above succeeded AND its ALLOWED audit row is durably written. Any thrown

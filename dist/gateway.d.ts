@@ -42,8 +42,8 @@
  *                              ssoSharedSecret is generated; the proxy must send it as
  *                              x-gateway-sso-secret.
  */
-export { createAgentGateway, evaluateRule, validatePolicies, signWebhookBody, readPersistedListenPort, createRedactor, POLICY_PRESETS, applyPreset, verifyLicenseKey, signLicenseV2, featuresFor, computeRowHash, GENESIS_HASH, inspectResponseBody, inspectMcpResult, scanDescriptor, canonicalJson, } from "./core";
-export type { Redactor, McpGuard, GuardResult, WaitResult, ToolCallRequest, ExecuteOverride, LicenseStatus, LicenseTier, LicenseFeatures, VerifyReport, Workspace, SimulationReport, Finding, } from "./core";
+export { createAgentGateway, evaluateRule, validatePolicies, signWebhookBody, readPersistedListenPort, createRedactor, POLICY_PRESETS, applyPreset, verifyLicenseKey, signLicenseV2, featuresFor, computeRowHash, GENESIS_HASH, inspectResponseBody, inspectMcpResult, scanDescriptor, canonicalJson, createWireScanner, } from "./core";
+export type { Redactor, McpGuard, GuardResult, WaitResult, ToolCallRequest, ExecuteOverride, LicenseStatus, LicenseTier, LicenseFeatures, VerifyReport, Workspace, SimulationReport, Finding, WireFinding, WireScan, WireScanner, } from "./core";
 export { createMcpHttpProxy, startMcpStdioProxy, gateToolCall, parseSse } from "./mcpProxy";
 export type { McpHttpProxyOptions, McpStdioProxyOptions, McpStdioProxy } from "./mcpProxy";
-export type { AgentGateway, AgentGatewayOptions, AuthUser, GatewayConfig, GatewaySettings, McpSecurityConfig, PolicyCondition, PolicyOperator, PolicyTier, Rule, RuleMode, Rules, UserRole, } from "./core";
+export type { AgentGateway, AgentGatewayOptions, AuthUser, GatewayConfig, GatewaySettings, McpSecurityConfig, PolicyCondition, PolicyOperator, PolicyTier, RedactionConfig, RedactionDetectors, RedactionPattern, Rule, RuleMode, Rules, UserRole, } from "./core";

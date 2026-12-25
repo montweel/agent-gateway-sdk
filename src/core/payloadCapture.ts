@@ -27,11 +27,12 @@ import { scrubSecrets } from "./redactor";
 const MAX_RAW_CAPTURE_BYTES = 1024 * 1024;
 
 /** Sanitised end-user value: trimmed, control characters removed, secrets masked, capped. */
-export function cleanEndUser(raw: string | undefined): string | null {
+export function cleanEndUser(raw: string | undefined, mask: (text: string) => string = (s) => s): string | null {
   if (typeof raw !== "string") return null;
   const clean = raw.replace(/[\u0000-\u001f\u007f]/g, "").trim();
   if (!clean) return null;
-  return scrubSecrets(clean.slice(0, MAX_END_USER_LENGTH)).text;
+  // Masked before it is cut: half a secret would no longer be recognised.
+  return scrubSecrets(mask(clean)).text.slice(0, MAX_END_USER_LENGTH);
 }
 
 export interface EndUser {
@@ -41,8 +42,8 @@ export interface EndUser {
 }
 
 /** Who the agent acts for, and whether the trusted identity proxy vouched for it. */
-export function endUserOf(get: (name: string) => string | undefined, cfg: Pick<GatewayConfig, "ssoTrustProxyHeader" | "ssoSharedSecret" | "ssoUserHeader">): EndUser {
-  const endUser = cleanEndUser(get(cfg.ssoUserHeader));
+export function endUserOf(get: (name: string) => string | undefined, cfg: Pick<GatewayConfig, "ssoTrustProxyHeader" | "ssoSharedSecret" | "ssoUserHeader">, mask?: (text: string) => string): EndUser {
+  const endUser = cleanEndUser(get(cfg.ssoUserHeader), mask);
   if (endUser === null) return { endUser: null, verified: false };
   const secret = cfg.ssoSharedSecret;
   const verified = cfg.ssoTrustProxyHeader && secret.length >= 32 && safeEqualStrings(get(SSO_SECRET_HEADER) ?? "", secret);

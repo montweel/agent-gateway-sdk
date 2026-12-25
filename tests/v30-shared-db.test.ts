@@ -15,7 +15,7 @@ import { after, describe, test } from "node:test";
 import express from "express";
 import sqlite3 from "sqlite3";
 import { closeServer, listen, makeHarness, onCleanup, postJson, runCleanups, sqliteAll, sqliteGet, sqliteRun, tempDir, waitFor } from "./helpers";
-import { createAuditLedger } from "../src/core/auditLedger";
+import { PRUNE_BATCH, createAuditLedger } from "../src/core/auditLedger";
 import { createDatabase, isBusy, retryBusy } from "../src/core/db";
 import type { Db } from "../src/core/db";
 import { createSettingsStore } from "../src/core/settingsStore";
@@ -165,6 +165,154 @@ describe("sealing from several processes", () => {
     const stored = (await dbs[0].all<{ id: number }>("SELECT id FROM agent_logs ORDER BY id")).map((r) => r.id);
     assert.equal(stored.length, 800);
     assert.deepEqual(acked.sort((x, y) => x - y), stored);
+  });
+});
+
+describe("retention", () => {
+  /** `count` sealed rows of about `size` bytes each. */
+  async function fill(db: Db, count: number, size = 10): Promise<void> {
+    await db.run(
+      `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
+       INSERT INTO agent_logs (timestamp, method, path, status, detail) SELECT '2026-01-01T00:00:00.000Z', 'POST', '/api/x', 'ALLOWED', ? FROM n`,
+      [count, "x".repeat(size)]
+    );
+    await createAuditLedger(db).sealPending();
+  }
+  /** `db` that runs `after` once each retention DELETE is done. */
+  function watched(db: Db, after: (deleted: number) => Promise<unknown> | void): Db {
+    return {
+      ...db,
+      run: async (sql, params) => {
+        const r = await db.run(sql, params);
+        if (sql.startsWith("DELETE FROM agent_logs")) await after(r.changes);
+        return r;
+      },
+    };
+  }
+  const ids = async (db: Db): Promise<{ low: number; n: number }> => (await db.get<{ low: number; n: number }>("SELECT MIN(id) AS low, COUNT(*) AS n FROM agent_logs"))!;
+
+  test("small batches, oldest first; the chain verifies after each one, while rows are written and sealed", async () => {
+    const { dbs: [a, b] } = await connections(2);
+    await fill(a, 2000);
+    const other = createAuditLedger(b);
+    const sizes: number[] = [];
+    let added = 0;
+    const deleted = await createAuditLedger(
+      watched(a, async (n) => {
+        sizes.push(n);
+        const { low, n: left } = await ids(b);
+        const gone = sizes.reduce((x, y) => x + y, 0);
+        assert.deepEqual([low, left], [gone + 1, 2000 + added - gone]); // no gap in the middle
+        await addRows(b, 3);
+        added += 3;
+        await other.sealPending();
+        const v = await other.verify();
+        assert.deepEqual([v.ok, v.reason, v.checked, v.unsealed], [true, null, 300 + added, 0]);
+      })
+    ).prune(300);
+    assert.equal(deleted, 1700);
+    assert.ok(sizes.length > 1 && sizes.every((n) => n <= PRUNE_BATCH), String(sizes));
+    await assertSealed(b, 300 + added);
+  });
+
+  test("a second call joins the running one; two processes pruning together delete no more than they should", async () => {
+    const { dbs: [a, b] } = await connections(2);
+    await fill(a, 1500);
+    let deletes = 0;
+    const ledger = createAuditLedger(watched(a, () => void deletes++));
+    const first = ledger.prune(200);
+    assert.equal(ledger.prune(200), first);
+    const [mine, theirs] = await Promise.all([first, createAuditLedger(b).prune(200)]);
+    assert.equal(mine + theirs, 1300);
+    assert.ok(deletes <= Math.ceil(1300 / PRUNE_BATCH) + 1);
+    await assertSealed(a, 200);
+    assert.equal(await ledger.prune(100), 100); // and a later one runs again
+  });
+
+  test("stop() between batches ends it at once; the chain is whole and the next start finishes the job", async () => {
+    const dir = tempDir();
+    onCleanup(async () => removeDir(dir));
+    const dbPath = path.join(dir, "logs.db");
+    const db = createDatabase(dbPath);
+    await db.init();
+    await fill(db, 3000);
+    let batches = 0;
+    let stoppedAt = 0;
+    const ledger = createAuditLedger(
+      watched(db, () => {
+        if (++batches === 2) setTimeout(() => ((stoppedAt = performance.now()), ledger.stop()), 1); // during the pause
+      })
+    );
+    assert.equal(await ledger.prune(100), 2 * PRUNE_BATCH);
+    assert.ok(performance.now() - stoppedAt < 500);
+    assert.equal(await ledger.prune(100), 0); // stopped
+    await db.close();
+
+    const again = createDatabase(dbPath);
+    await again.init();
+    await assertSealed(again, 100);
+    assert.equal(await createAuditLedger(again).prune(100), 2900 - 2 * PRUNE_BATCH);
+    await assertSealed(again, 100);
+    await again.close();
+  });
+
+  test("closing the database during a prune neither hangs nor fails", async () => {
+    const dir = tempDir();
+    onCleanup(async () => removeDir(dir));
+    const db = createDatabase(path.join(dir, "logs.db"));
+    await db.init();
+    await fill(db, 3000);
+    const ledger = createAuditLedger(db);
+    const pruning = ledger.prune(100);
+    await new Promise((r) => setTimeout(r, 40));
+    ledger.stop();
+    await db.close();
+    assert.ok((await pruning) < 2900);
+  });
+
+  test("verify() that overlaps a prune raises no false alarm; a deleted row is still reported", async () => {
+    const { dbs: [a, b] } = await connections(2);
+    await fill(a, 1000);
+    let armed = true;
+    const slow: Db = {
+      ...a,
+      all: async <T>(sql: string, params?: unknown[]) => {
+        if (armed && sql.includes("FROM agent_logs WHERE id >")) {
+          armed = false;
+          await createAuditLedger(b).prune(100); // after verify() read the checkpoint, before it reads the rows
+        }
+        return a.all<T>(sql, params);
+      },
+    };
+    const v = await createAuditLedger(slow).verify();
+    assert.deepEqual([armed, v.ok, v.reason, v.checked], [false, true, null, 100]);
+    await a.run("DELETE FROM agent_logs WHERE id = 950");
+    assert.equal((await createAuditLedger(a).verify()).brokenAt, 951);
+  });
+
+  test("a large backlog does not stall audit writes, and the WAL stays small", async () => {
+    const { dbs: [a], dbPath } = await connections(1);
+    await fill(a, 40_000, 1500);
+    await a.all("PRAGMA wal_checkpoint(TRUNCATE)"); // the bulk insert's own WAL
+    const waits: number[] = [];
+    let pruning = true;
+    const pruned = createAuditLedger(a).prune(10_000).finally(() => (pruning = false));
+    while (pruning) {
+      const t = performance.now();
+      await addRows(a, 1);
+      waits.push(performance.now() - t);
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.equal(await pruned, 30_000);
+    waits.sort((x, y) => x - y);
+    const [p99, max] = [waits[Math.floor(waits.length * 0.99)], waits[waits.length - 1]];
+    const mb = fs.statSync(`${dbPath}-wal`).size / 1048576;
+    console.log(`      ${waits.length} writes during the prune: p99 ${p99.toFixed(1)} ms, max ${max.toFixed(1)} ms; WAL ${mb.toFixed(1)} MB`);
+    assert.ok(mb < 20, `WAL is ${mb.toFixed(1)} MB`);
+    assert.ok(waits.length > 50, `only ${waits.length} writes got through`);
+    assert.ok(p99 < 100 && max < 300, `p99 ${p99.toFixed(0)} ms, max ${max.toFixed(0)} ms`);
+    await createAuditLedger(a).sealPending();
+    await assertSealed(a, 10_000 + waits.length);
   });
 });
 

@@ -120,6 +120,33 @@ Then open the admin console. **Gateway Setup** walks you through the rest withou
 
 ---
 
+## Performance & reliability
+
+- **About 2 ms median latency:** 1.2–1.6 ms through the HTTP proxy at 50–600 req/s, and 1.9–2.5 ms with wire DLP at 50–400 req/s. A direct call without Mont took 0.1 ms.
+- **900 req/s sustained** through one gateway with p95 ≤ 25 ms and p99 ≤ 50 ms, or 600 req/s with DLP scanning both directions.
+- **0 errors, 0 lost audit rows and 0 leaked secrets** in 212,670 load-test requests. Every hash chain verified afterwards.
+- **15 of 16 chaos scenarios passed:** crashes, corrupt rules, and locked or broken databases all fail closed. The exception is an operating-system limit: after a `SIGKILL`, an MCP server that ignores its closed stdin keeps running.
+
+| Workload | Load | Throughput | p50 | p95 | p99 |
+|---|---|---|---|---|---|
+| HTTP, enforce + audit | paced arrivals | **899 req/s** | 4.5 ms | 16.4 ms | 23.8 ms |
+| HTTP + wire DLP, both directions | paced arrivals | **598 req/s** | 7.3 ms | 21.7 ms | 31.6 ms |
+| MCP `tools/call` + tool pins + DLP | 10 connections | **1,257 req/s** | 7.2 ms | 13.1 ms | 16.9 ms |
+
+Several processes can share one `logs.db`. They write to the same file, so this buys integrity, not speed, and tail latency under a burst is much higher than in the table above:
+
+| Shared `logs.db`, burst of 25 connections per process | Combined throughput | Worst p99 | Lost or duplicate audit rows | Hash chain |
+|---|---|---|---|---|
+| 2 processes | 1,224 req/s | 297 ms | 0 | intact |
+| 4 processes | 1,030 req/s | 1,133 ms | 0 | intact |
+
+**What was measured:** these are end-to-end numbers (full proxy, wire DLP where listed, durable SQLite WAL persistence and SHA-256 hash chaining, with one Node.js JavaScript thread per gateway process) on a consumer laptop that also ran the load generator and the upstream, not an in-memory microbenchmark.
+
+**In practice:** LLM reasoning and upstream API calls take 500–5,000 ms, so about 2 ms of median gateway overhead is 0.4% or less, and one local instance comfortably serves hundreds of concurrent agents.
+
+**Reproduce it:** run `npm run benchmark` in a clone of this repo for the load test and the chaos suite (`npm run benchmark -- --full` for the longer run used here). Results vary with hardware and background load. These are from an Intel Core i5-1235U with 16 GB RAM, Windows 11 and Node 26, plugged in.
+
+---
 ## Feature & tier overview
 
 Licenses are offline Ed25519 keys and nothing phones home. Every new install gets an instant 7-day Pro trial, and a [free 90-day Pro trial key](https://montweel.com/#license-renewal) needs no credit card.
@@ -463,7 +490,7 @@ Each **workspace** has its own rules, budgets, upstream URL, emergency switch, b
 
 ## Deploy with Docker
 
-The official image is **`ghcr.io/montweel/agent-gateway`** (`linux/amd64` and `linux/arm64`). Tags: `latest`, `<major>.<minor>` (e.g. `2.2`) and the exact version (e.g. `2.2.0`).
+The official image is **`ghcr.io/montweel/agent-gateway`** (`linux/amd64` and `linux/arm64`). Tags: `latest`, `<major>.<minor>` (e.g. `2.3`) and the exact version (e.g. `2.3.0`).
 
 Copy [`docker-compose.yml`](docker-compose.yml) next to your other services, then:
 
@@ -586,8 +613,9 @@ npm run keygen -- verify MONT-V2.eyJ2Ijoy...
 ```bash
 npm install && npm --prefix dashboard install
 npm run typecheck      # gateway + tools
-npm test               # 10 files, 103 tests: fail-closed chaos, v1.2, v1.3 shop kit, v2.0 enterprise, owner UX,
-                       # audit trail, compliance, secret masking, license gating, Community phone approvals
+npm test               # 14 files, 267 tests: fail-closed chaos, v1.2, v1.3 shop kit, v2.0 enterprise, owner UX,
+                       # audit trail, compliance, secret masking, license gating, Community phone approvals,
+                       # monitor mode, tool pinning, wire redaction, shared database
 npm run check:server-json   # server.json (MCP Registry) matches package.json
 npm run build:all      # dist/ + dashboard/dist/
 npm run dev            # gateway with reload; dashboard: npm --prefix dashboard run dev

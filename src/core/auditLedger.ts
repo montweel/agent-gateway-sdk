@@ -63,6 +63,9 @@ const CHECKPOINT_KEY = "audit_chain_checkpoint";
 const HEAD_KEY = "audit_chain_head";
 const SEAL_BATCH = 500;
 const VERIFY_PAGE = 2000;
+/** Retention deletes this many rows per write, then pauses: one big DELETE holds up every audit insert. */
+export const PRUNE_BATCH = 250;
+const PRUNE_PAUSE_MS = 25;
 /** Attempts in a row that sealed nothing because another process was faster, before the next kick. */
 const MAX_STALE_ROUNDS = 10;
 
@@ -186,7 +189,10 @@ export interface AuditLedger {
   /** Seals every unsealed row now. Resolves with how many rows were sealed. */
   sealPending(): Promise<number>;
   verify(): Promise<VerifyReport>;
-  /** Deletes all but the newest `keep` rows, recording a checkpoint first. Only sealed rows are removed. */
+  /**
+   * Deletes all but the newest `keep` rows, oldest first and in small batches, recording a checkpoint
+   * first. Only sealed rows are removed. A call while one is running joins it; stop() ends it early.
+   */
   prune(keep: number): Promise<number>;
   head(): Promise<ChainPoint | null>;
   start(intervalMs?: number): void;
@@ -209,6 +215,8 @@ export function createAuditLedger(db: Db): AuditLedger {
   let kickTimer: NodeJS.Timeout | undefined;
   let interval: NodeJS.Timeout | undefined;
   let stopped = false;
+  let pruning: Promise<number> | null = null;
+  let endPause: (() => void) | undefined;
 
   async function setting(key: string): Promise<string | undefined> {
     return (await db.get<{ value: string }>("SELECT value FROM system_settings WHERE key = ?", [key]))?.value;
@@ -274,7 +282,17 @@ export function createAuditLedger(db: Db): AuditLedger {
     return sealing;
   }
 
+  /** Retention may remove rows while they are being read, which looks like tampering: then look again. */
   async function verify(): Promise<VerifyReport> {
+    for (let attempt = 1; ; attempt++) {
+      const report = await verifyOnce();
+      if (report.ok || attempt === 3) return report;
+      const now = parsePoint(await setting(CHECKPOINT_KEY));
+      if (now?.id === report.checkpoint?.id) return report;
+    }
+  }
+
+  async function verifyOnce(): Promise<VerifyReport> {
     const checkpoint = parsePoint(await setting(CHECKPOINT_KEY));
     const storedHead = parsePoint(await setting(HEAD_KEY));
     const report: VerifyReport = {
@@ -336,18 +354,41 @@ export function createAuditLedger(db: Db): AuditLedger {
     return report;
   }
 
-  async function prune(keep: number): Promise<number> {
+  function prune(keep: number): Promise<number> {
+    pruning ??= pruneOnce(keep).finally(() => {
+      pruning = null;
+    });
+    return pruning;
+  }
+
+  async function pruneOnce(keep: number): Promise<number> {
+    if (stopped) return 0;
     // The newest row that will be deleted; everything after it stays.
     const cutoff = await db.get<{ id: number; row_hash: string | null }>("SELECT id, row_hash FROM agent_logs ORDER BY id DESC LIMIT 1 OFFSET ?", [keep]);
-    if (!cutoff) return 0;
+    if (!cutoff || stopped) return 0;
     if (!cutoff.row_hash) {
       await sealPending();
       return 0; // next cleanup round
     }
-    // Checkpoint first: if the process dies between the two statements, verify still starts at the checkpoint.
+    // Checkpoint first, at the final cutoff: verify starts after it, so the chain is whole at every
+    // moment from here on, also if the process dies between two batches (the next round continues).
     await advance(CHECKPOINT_KEY, { id: cutoff.id, hash: cutoff.row_hash });
-    const r = await db.run("DELETE FROM agent_logs WHERE id <= ? AND row_hash IS NOT NULL", [cutoff.id]);
-    return r.changes;
+    let total = 0;
+    while (!stopped) {
+      // Oldest first, so the cutoff row, which the sealer may still link to, goes last.
+      const r = await db.run("DELETE FROM agent_logs WHERE id IN (SELECT id FROM agent_logs WHERE id <= ? AND row_hash IS NOT NULL ORDER BY id LIMIT ?)", [cutoff.id, PRUNE_BATCH]);
+      total += r.changes;
+      if (r.changes < PRUNE_BATCH || stopped) break;
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, PRUNE_PAUSE_MS);
+        endPause = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+      });
+      endPause = undefined;
+    }
+    return total;
   }
 
   return {
@@ -377,6 +418,7 @@ export function createAuditLedger(db: Db): AuditLedger {
       interval = undefined;
       if (kickTimer) clearTimeout(kickTimer);
       kickTimer = undefined;
+      endPause?.();
     },
   };
 }

@@ -55,6 +55,8 @@ import type { Db } from "./db";
  * digest sent to your phone / Slack: an off-box copy of the chain's state.
  */
 export declare const GENESIS_HASH: string;
+/** Retention deletes this many rows per write, then pauses: one big DELETE holds up every audit insert. */
+export declare const PRUNE_BATCH = 250;
 export interface LedgerRow {
     id: number;
     timestamp: string;
@@ -114,7 +116,10 @@ export interface AuditLedger {
     /** Seals every unsealed row now. Resolves with how many rows were sealed. */
     sealPending(): Promise<number>;
     verify(): Promise<VerifyReport>;
-    /** Deletes all but the newest `keep` rows, recording a checkpoint first. Only sealed rows are removed. */
+    /**
+     * Deletes all but the newest `keep` rows, oldest first and in small batches, recording a checkpoint
+     * first. Only sealed rows are removed. A call while one is running joins it; stop() ends it early.
+     */
     prune(keep: number): Promise<number>;
     head(): Promise<ChainPoint | null>;
     start(intervalMs?: number): void;

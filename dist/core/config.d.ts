@@ -1,4 +1,4 @@
-import type { AgentGatewayOptions, GatewayConfig } from "./types";
+import type { AgentGatewayOptions, GatewayConfig, McpSecurityConfig } from "./types";
 export interface ConfigStore {
     /** Cached; re-read only when config.json changes on disk. Returns a fresh copy. */
     load(): GatewayConfig;
@@ -20,4 +20,12 @@ export interface ConfigStore {
 }
 /** A redact key as typed (trimmed). Keys that are empty, too long or not a string are dropped. */
 export declare function cleanRedactKeys(value: unknown): string[] | null;
+/**
+ * config.json "mcpSecurity" over `base`. A missing key keeps the base value; an invalid or unknown one
+ * is listed in `problems` and otherwise ignored.
+ */
+export declare function parseMcpSecurity(value: unknown, base?: McpSecurityConfig): {
+    config: McpSecurityConfig;
+    problems: string[];
+};
 export declare function createConfigStore(configPath: string, options: AgentGatewayOptions): ConfigStore;

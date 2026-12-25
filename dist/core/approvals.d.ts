@@ -41,7 +41,7 @@ export interface ApprovalService {
 /**
  * Who decided, as recorded in agent_logs.approved_by and shown to auditors. `actor` is the raw
  * decider id used everywhere else (decided_by, API responses): the dashboard account, "sso:<user>",
- * "telegram:@user", "slack:<user>", "mobile-link" (signed link) or "auto:caller-blocked-by:<actor>".
+ * "cli:<os user>", "telegram:@user", "slack:<user>", "mobile-link" (signed link) or "auto:caller-blocked-by:<actor>".
  */
 export declare function approverLabel(actor: string): string;
 /** 403 for an Edit & Approve attempt without Pro / Agency / Trial. The pending approval is left untouched. */

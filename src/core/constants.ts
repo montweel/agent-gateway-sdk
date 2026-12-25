@@ -72,6 +72,10 @@ export const DEFAULT_CONFIG: GatewayConfig = {
     capturePayloads: true,
     redactKeys: ["password", "token", "authorization", "credit_card", "ssn", "secret", "key"],
   },
+  mcpSecurity: {
+    rugPull: { trustOnFirstUse: true, onChange: "quarantine" },
+    toolPoisoning: { action: "quarantine" },
+  },
 };
 
 // ---- Compliance audit trail (payload capture + attribution) ----

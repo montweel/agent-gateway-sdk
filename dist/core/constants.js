@@ -68,6 +68,10 @@ exports.DEFAULT_CONFIG = {
         capturePayloads: true,
         redactKeys: ["password", "token", "authorization", "credit_card", "ssn", "secret", "key"],
     },
+    mcpSecurity: {
+        rugPull: { trustOnFirstUse: true, onChange: "quarantine" },
+        toolPoisoning: { action: "quarantine" },
+    },
 };
 // ---- Compliance audit trail (payload capture + attribution) ----
 // The end user is read from the configured SSO user header (ssoUserHeader, default x-forwarded-user).

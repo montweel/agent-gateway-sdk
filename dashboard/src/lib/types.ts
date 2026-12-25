@@ -11,11 +11,13 @@ export type LogStatus =
   /** Monitor mode (dry run): forwarded, although a rule would have blocked / held it. */
   | 'WOULD_BLOCK'
   | 'WOULD_REQUIRE_APPROVAL'
+  /** Not a request: an MCP tool definition was pinned, changed, flagged, quarantined or approved. */
+  | 'TOOL_EVENT'
 /** 'monitor' = dry run: rules are evaluated and logged, but requests are forwarded. */
 export type PolicyMode = 'enforce' | 'monitor'
 export type ApprovalStatus = 'PENDING' | 'EXECUTING' | 'APPROVED' | 'REJECTED' | 'FAILED' | 'EXPIRED'
 export type Decision = 'APPROVE' | 'REJECT' | 'RETRY'
-export type Tab = 'rules' | 'approvals' | 'logs' | 'analytics' | 'team' | 'setup' | 'settings'
+export type Tab = 'rules' | 'approvals' | 'logs' | 'analytics' | 'tools' | 'team' | 'setup' | 'settings'
 export type UserRole = 'admin' | 'viewer'
 
 export interface AuthUser {
@@ -152,6 +154,8 @@ export interface LogRow {
   shadow?: 'BLOCK' | 'APPROVAL' | null
   /** 'monitor' when decided in monitor mode (dry run); null = enforced. */
   policy_mode?: PolicyMode | null
+  /** MCP: SHA-256 of the tool definition that was active. */
+  tool_schema_hash?: string | null
   original_payload?: string | null
   modified_payload?: string | null
   row_hash?: string | null
@@ -558,6 +562,53 @@ export interface LedgerVerifyReport {
   brokenAt: number | null
   reason: string | null
   verifiedAt: string
+}
+
+// =====================================================================
+// v2.3: MCP tool pinning (GET /tools, /tools/diff)
+// =====================================================================
+export interface ToolFinding {
+  rule: string
+  severity: 'high' | 'low'
+  path: string
+  excerpt: string
+}
+
+export interface McpTool {
+  serverId: string
+  toolName: string
+  /** toolName with hidden characters made visible: show this one. */
+  displayName: string
+  status: 'approved' | 'quarantined' | 'flagged'
+  reason: string | null
+  pinnedHash: string
+  pendingHash: string | null
+  observedHash: string
+  approvedBy: string | null
+  firstSeenAt: string
+  updatedAt: string
+  findings: ToolFinding[]
+}
+
+export interface McpToolsResponse {
+  policy: {
+    rugPull: { trustOnFirstUse: boolean; onChange: 'quarantine' | 'alert' | 'approve' }
+    toolPoisoning: { action: 'quarantine' | 'sanitize' | 'monitor' }
+  }
+  effectiveMode: PolicyMode
+  tools: McpTool[]
+}
+
+export interface ToolDiffEntry {
+  path: string
+  kind: 'added' | 'removed' | 'changed'
+  before: string | null
+  after: string | null
+}
+
+export interface McpToolDiff extends McpTool {
+  changes: ToolDiffEntry[]
+  definition: ToolDiffEntry[]
 }
 
 export type SimOutcome = 'ALLOW' | 'BLOCK' | 'REQUIRE_APPROVAL' | 'RATE_LIMITED'

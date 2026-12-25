@@ -1,4 +1,4 @@
-import type { AgentGatewayOptions, AuditConfig, GatewayConfig } from "./types";
+import type { AgentGatewayOptions, AuditConfig, GatewayConfig, McpSecurityConfig } from "./types";
 import { DEFAULT_CONFIG, HEADER_NAME_REGEX } from "./constants";
 import { randomHex } from "./crypto";
 import { createFileCache } from "./fileCache";
@@ -73,6 +73,40 @@ function parseAuditConfig(value: unknown): AuditConfig {
   return out;
 }
 
+const plainObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+/**
+ * config.json "mcpSecurity" over `base`. A missing key keeps the base value; an invalid or unknown one
+ * is listed in `problems` and otherwise ignored.
+ */
+export function parseMcpSecurity(value: unknown, base: McpSecurityConfig = DEFAULT_CONFIG.mcpSecurity): { config: McpSecurityConfig; problems: string[] } {
+  const config: McpSecurityConfig = { rugPull: { ...base.rugPull }, toolPoisoning: { ...base.toolPoisoning } };
+  const problems: string[] = [];
+  const section = (parent: unknown, name: string, keys: string[]): Record<string, unknown> => {
+    if (parent === undefined) return {};
+    if (!plainObject(parent)) {
+      problems.push(`${name} must be an object`);
+      return {};
+    }
+    for (const k of Object.keys(parent)) if (!keys.includes(k)) problems.push(`${name}.${k} is not a known setting`);
+    return parent;
+  };
+  const choice = <T extends string>(v: unknown, name: string, allowed: readonly T[], fallback: T): T => {
+    if (v === undefined) return fallback;
+    if ((allowed as readonly unknown[]).includes(v)) return v as T;
+    problems.push(`${name} must be one of ${allowed.join(", ")}`);
+    return fallback;
+  };
+  const root = section(value, "mcpSecurity", ["rugPull", "toolPoisoning"]);
+  const rug = section(root.rugPull, "mcpSecurity.rugPull", ["trustOnFirstUse", "onChange"]);
+  const poison = section(root.toolPoisoning, "mcpSecurity.toolPoisoning", ["action"]);
+  if (typeof rug.trustOnFirstUse === "boolean") config.rugPull.trustOnFirstUse = rug.trustOnFirstUse;
+  else if (rug.trustOnFirstUse !== undefined) problems.push("mcpSecurity.rugPull.trustOnFirstUse must be true or false");
+  config.rugPull.onChange = choice(rug.onChange, "mcpSecurity.rugPull.onChange", ["quarantine", "alert", "approve"] as const, config.rugPull.onChange);
+  config.toolPoisoning.action = choice(poison.action, "mcpSecurity.toolPoisoning.action", ["quarantine", "sanitize", "monitor"] as const, config.toolPoisoning.action);
+  return { config, problems };
+}
+
 const newSecret = (): string => randomHex(32);
 const validSecret = (v: unknown): v is string => typeof v === "string" && v.length >= 32;
 
@@ -87,6 +121,9 @@ export function createConfigStore(configPath: string, options: AgentGatewayOptio
       const mode = (parsed as { mode?: unknown }).mode;
       if (mode !== undefined && !isPolicyMode(mode)) {
         console.error('config.json "mode" must be "enforce" or "monitor"; it is ignored.');
+      }
+      for (const p of parseMcpSecurity((parsed as { mcpSecurity?: unknown }).mcpSecurity).problems) {
+        console.error(`config.json: ${p}; it is ignored.`);
       }
       return { raw: parsed as RawConfigFile, parseError: false };
     } catch (err) {
@@ -140,6 +177,7 @@ export function createConfigStore(configPath: string, options: AgentGatewayOptio
       ssoUserHeader: cleanHeaderName(raw.ssoUserHeader, DEFAULT_CONFIG.ssoUserHeader),
       ssoRoleHeader: cleanHeaderName(raw.ssoRoleHeader, DEFAULT_CONFIG.ssoRoleHeader),
       audit: parseAuditConfig(raw.audit),
+      mcpSecurity: parseMcpSecurity(raw.mcpSecurity).config,
     };
   }
 
@@ -161,6 +199,8 @@ export function createConfigStore(configPath: string, options: AgentGatewayOptio
         ...(config.audit.complianceFrameworks ? { complianceFrameworks: [...config.audit.complianceFrameworks] } : {}),
       },
     };
+    // Written only once it says something, so an existing config.json does not grow a new section.
+    if (JSON.stringify(config.mcpSecurity) !== JSON.stringify(parseMcpSecurity(raw.mcpSecurity).config)) merged.mcpSecurity = config.mcpSecurity;
     if (secret) merged.ssoSharedSecret = secret;
     persist(merged);
     memorySecret = undefined;

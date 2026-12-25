@@ -23,6 +23,7 @@ import { createAgentGateway, readPersistedListenPort } from "./gateway";
 import { createConfigStore } from "./core/config";
 import { parseTargetUrl, sendCaughtError, sendError } from "./core/utils";
 import { createBaseApp, installShutdown, listen, mountAdmin } from "./host";
+import { toolsCommand } from "./toolsCli";
 import { DEFAULT_APPROVAL_WAIT_MS, createMcpHttpProxy, startMcpStdioProxy } from "./mcpProxy";
 
 const DEFAULT_PROXY_PORT = 8080;
@@ -46,6 +47,8 @@ Usage:
                                         guard an MCP server over Streamable HTTP
   agent-gateway-sdk mcp-stdio [options] -- <command> [args...]
                                         guard a local stdio MCP server (use as the command in your MCP client)
+  agent-gateway-sdk tools <list|diff|approve> [options]
+                                        review MCP tool definitions (pinning, rug-pull and poisoning detection)
   agent-gateway-sdk help                show this help
   agent-gateway-sdk --version
 
@@ -63,6 +66,7 @@ Options for mcp-http:
   --wait-seconds <n>   how long a tool call needing approval is held (default 300)
   --workspace <slug>   default workspace for calls that do not name one (header x-mont-workspace,
                        a mws_ key, or the /w/<slug><path> endpoint)
+  --server-id <id>     name to pin this server's tools under (default: derived from --upstream)
   --admin-port, --admin-host, --data-dir   as for start
   Legacy MCP clients (HTTP+SSE, 2024-11-05) connect to http://<host>:<port><path>/sse
 
@@ -72,8 +76,16 @@ Options for mcp-stdio:
   --no-admin           do not start the admin console
   --data-dir <dir>     as for start (share it between sessions to share rules and approvals)
   --workspace <slug>   the client workspace these tool calls belong to (rules, budgets, approvals)
+  --server-id <id>     name to pin this server's tools under (default: derived from the command and its
+                       arguments; set it to keep the pins when those change)
   MONT_AGENT_KEY       optional agent key (agk_...) or workspace key (mws_...) identifying this client
   Tool rules use the MCP method: "MCP /api/mcp/tools/<tool name>" (wildcards allowed).
+
+Reviewing MCP tools (works while the gateway runs):
+  tools list                                     every pinned tool: status, hash and findings
+  tools diff <server-id> <tool>                  what changed since the definition was approved
+  tools approve <server-id> <tool> --hash <h>    trust exactly the definition with this hash (12+ characters)
+  --data-dir <dir>                               the gateway's data folder (default: current folder)
 
 Options for start:
   --target <url>       upstream API to protect (saved to config.json), e.g. https://api.mystore.com
@@ -204,6 +216,7 @@ async function mcpHttp(argv: string[]): Promise<void> {
       "admin-host": { type: "string" },
       "data-dir": { type: "string" },
       workspace: { type: "string" },
+      "server-id": { type: "string" },
       monitor: { type: "boolean" },
     },
     strict: true,
@@ -225,7 +238,7 @@ async function mcpHttp(argv: string[]): Promise<void> {
 
   const app = createBaseApp();
   app.use(gateway.approvalCallbackRouter);
-  const mcpRouter = createMcpHttpProxy(gateway, { upstreamUrl: upstream.toString(), approvalWaitMs: waitMs(values["wait-seconds"]), workspace: values.workspace });
+  const mcpRouter = createMcpHttpProxy(gateway, { upstreamUrl: upstream.toString(), approvalWaitMs: waitMs(values["wait-seconds"]), workspace: values.workspace, serverId: values["server-id"] });
   app.use(mountPath, mcpRouter);
   // Path-prefix workspace routing: http://<host>:<port>/w/<slug><path>
   app.use(`/w/:slug${mountPath}`, mcpRouter);
@@ -263,6 +276,7 @@ async function mcpStdio(argv: string[]): Promise<void> {
       "no-admin": { type: "boolean" },
       "data-dir": { type: "string" },
       workspace: { type: "string" },
+      "server-id": { type: "string" },
       monitor: { type: "boolean" },
     },
     strict: true,
@@ -296,6 +310,7 @@ async function mcpStdio(argv: string[]): Promise<void> {
     approvalWaitMs: waitMs(values["wait-seconds"]),
     agentKey: process.env.MONT_AGENT_KEY?.trim() || null,
     workspace: values.workspace ?? null,
+    serverId: values["server-id"],
   });
   const code = await proxy.exited;
   await Promise.all(servers.map((s) => new Promise<void>((r) => s.close(() => r()))));
@@ -324,6 +339,10 @@ async function main(): Promise<void> {
   }
   if (command === "mcp-stdio") {
     await mcpStdio(rest);
+    return;
+  }
+  if (command === "tools") {
+    process.exitCode = await toolsCommand(rest);
     return;
   }
   console.error(`Unknown command "${command}".\n`);

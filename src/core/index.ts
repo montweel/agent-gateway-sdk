@@ -18,6 +18,8 @@
  *   proxy.ts        forwards allowed requests to targetUrl
  *   interceptor.ts  the /api/* guard (rate limit -> key -> kill-switch -> rules/policies -> block/queue/allow)
  *   policyMode.ts   v2.3 enforce / monitor (dry run) mode, gateway-wide and per rule
+ *   toolPins.ts     v2.3 MCP tool pinning (rug-pull detection): pins, verdicts, diffs, approval
+ *   toolScanner.ts  v2.3 static tool-poisoning scanner
  *   policy.ts       deterministic payload policy engine (body/query/headers tiers)
  *   approvals.ts    approval state machine, replay, revoke & block, rollback webhook
  *   approvalSigning.ts  HMAC-SHA256 one-click approval links
@@ -65,6 +67,7 @@ import { createAdminRouter } from "./adminRouter";
 import { createDiscoveryRouter } from "./discovery";
 import { createWorkspaceStore } from "./workspaces";
 import { createAuditLedger } from "./auditLedger";
+import { createToolPins } from "./toolPins";
 import { createPolicyModeResolver, monitorBanner, rulesWithMode } from "./policyMode";
 
 export type {
@@ -73,6 +76,7 @@ export type {
   AuthUser,
   GatewayConfig,
   GatewaySettings,
+  McpSecurityConfig,
   PolicyCondition,
   PolicyMode,
   PolicyOperator,
@@ -96,6 +100,9 @@ export type { VerifyReport } from "./auditLedger";
 export type { Workspace } from "./workspaces";
 export type { SimulationReport } from "./simulator";
 export { inspectResponseBody, inspectMcpResult } from "./responseGuard";
+export { scanDescriptor } from "./toolScanner";
+export type { Finding } from "./toolScanner";
+export { canonicalJson } from "./toolPins";
 
 export function createAgentGateway(options: AgentGatewayOptions = {}): AgentGateway {
   const port = options.port ?? 3000;
@@ -248,11 +255,12 @@ export function createAgentGateway(options: AgentGatewayOptions = {}): AgentGate
     emergency,
     workspaces,
     ledger,
-  } as Omit<GatewayContext, "approvals" | "bridges" | "guards" | "alerts"> as GatewayContext;
+  } as Omit<GatewayContext, "approvals" | "bridges" | "guards" | "alerts" | "toolPins"> as GatewayContext;
   ctx.approvals = createApprovalService(ctx);
   ctx.bridges = createApprovalBridges(ctx, endpoints);
   ctx.guards = createGuards(ctx);
   ctx.alerts = createAlerts(ctx, alertIntervalMs);
+  ctx.toolPins = createToolPins(ctx);
   settings.onChange(() => ctx.bridges.kick());
   emergency.onChange((state, previous) => {
     console.log(`[agent-gateway] Emergency mode: ${previous.mode} -> ${state.mode}${state.changedBy ? ` (by ${state.changedBy})` : ""}`);

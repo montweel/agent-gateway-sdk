@@ -18,7 +18,7 @@ export function registerMetricsRoutes(router: Router, ctx: GatewayContext): void
       }
 
       const byStatus = await db.all<{ status: string; count: number }>(
-        "SELECT status, COUNT(*) AS count FROM agent_logs GROUP BY status"
+        "SELECT status, COUNT(*) AS count FROM agent_logs WHERE status != 'TOOL_EVENT' GROUP BY status"
       );
       const pending = await db.get<{ count: number }>("SELECT COUNT(*) AS count FROM pending_actions WHERE status = 'PENDING'");
 

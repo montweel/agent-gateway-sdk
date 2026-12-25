@@ -41,6 +41,7 @@ const CSV_COLUMNS = [
     "end_user_verified",
     "approved_by",
     "policy_mode",
+    "tool_schema_hash",
 ];
 function csvCell(v) {
     let s = v === null || v === undefined ? "" : String(v);
@@ -125,7 +126,7 @@ function registerProtectionRoutes(router, ctx) {
             const filter = (0, logRoutes_1.logFilterSql)(req.query);
             let sql = `SELECT id, timestamp, workspace_id, method, path, status, shadow, amount, agent_key, caller_ip, user_agent, action_id, detail, row_hash, end_user,
                         CASE WHEN end_user IS NULL THEN NULL WHEN end_user_verified = 1 THEN 'verified' ELSE 'agent-claimed' END AS end_user_verified,
-                        approved_by, COALESCE(policy_mode, 'enforce') AS policy_mode
+                        approved_by, COALESCE(policy_mode, 'enforce') AS policy_mode, tool_schema_hash
                  FROM agent_logs WHERE 1=1${wf.sql}${filter.sql}`;
             const params = [...wf.params, ...filter.params];
             sql += " ORDER BY id DESC LIMIT 50000";

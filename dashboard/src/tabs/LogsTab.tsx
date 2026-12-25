@@ -332,6 +332,7 @@ export function LogsTab({
               <option value="RESPONSE_SCRUBBED">RESPONSE SCRUBBED</option>
               <option value="WOULD_BLOCK">WOULD BLOCK (monitor)</option>
               <option value="WOULD_REQUIRE_APPROVAL">WOULD REQUIRE APPROVAL (monitor)</option>
+              <option value="TOOL_EVENT">TOOL EVENT (MCP definitions)</option>
             </select>
           </label>
 
@@ -498,7 +499,7 @@ export function LogsTab({
                 </tr>
               ) : (
                 logs.map((log) => {
-                  const unregistered = !rulesLoading && !hasRule(rules, log.method, log.path)
+                  const unregistered = log.status !== 'TOOL_EVENT' && !rulesLoading && !hasRule(rules, log.method, log.path)
                   const isAdding = adding.has(ruleKey(log.method, log.path))
                   const suggested = suggestedMode(log.method)
                   const unknown = isUnknownEndpoint(log)

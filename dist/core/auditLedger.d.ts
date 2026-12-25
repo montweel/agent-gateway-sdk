@@ -24,6 +24,11 @@ import type { Db } from "./db";
  * on a sealed row breaks the chain. (A pre-2.3 process does not know the column: do not let one
  * share the database once monitor mode is in use.)
  *
+ * MCP tool pinning (v2.3): a row with tool_schema_hash gets one more tagged element,
+ * ["tool_schema_hash", "<sha256>"]. Rows without it (HTTP, tools never listed, everything written
+ * before v2.3) hash exactly as before. The same warning applies: every process sharing the database
+ * must know the column, or it seals such rows with a hash that does not verify.
+ *
  * Response capture: an ALLOWED row is written BEFORE the request is forwarded (fail-closed), so its
  * response arrives later. Such a row is written with response_pending = 1; the sealer stops at it
  * (rows are always sealed in id order) until the response lands or RESPONSE_CAPTURE_GRACE_MS
@@ -66,12 +71,13 @@ export interface LedgerRow {
     approved_by: string | null;
     response_payload: string | null;
     policy_mode: string | null;
+    tool_schema_hash: string | null;
     /** Not hashed: 1 while the row waits for its response (see the header comment). */
     response_pending: number | null;
     prev_hash: string | null;
     row_hash: string | null;
 }
-type Attribution = "end_user" | "end_user_verified" | "approved_by" | "response_payload" | "policy_mode";
+type Attribution = "end_user" | "end_user_verified" | "approved_by" | "response_payload" | "policy_mode" | "tool_schema_hash";
 type HashInput = Omit<LedgerRow, "prev_hash" | "row_hash" | "response_pending" | Attribution> & Partial<Pick<LedgerRow, Attribution>>;
 export declare function computeRowHash(prevHash: string, r: HashInput): string;
 export interface ChainPoint {

@@ -38,6 +38,10 @@ export interface AuditEntry {
     policyMode?: PolicyMode | null;
     /** Redacted request snapshot (see buildSnapshot) for the policy time-machine. */
     snapshot?: string | null;
+    /** MCP: SHA-256 of the tool definition that was active (see toolPins.ts). */
+    toolSchemaHash?: string | null;
+    /** Who decided (TOOL_EVENT approvals; request decisions are written by approvals.ts). */
+    approvedBy?: string | null;
     /**
      * The response will be attached later (payloadCapture.ts): the ledger holds this row unsealed
      * until it is, or until RESPONSE_CAPTURE_GRACE_MS passes.
@@ -65,7 +69,7 @@ export interface Audit {
     /** Best-effort, for refusals: the request is refused whether or not the row lands. */
     logRefusal(e: AuditEntry): Promise<void>;
 }
-export declare function createAudit(ctx: GatewayContext): Audit;
+export declare function createAudit(ctx: Pick<GatewayContext, "db" | "redactor" | "dbTimeoutMs" | "ledger">): Audit;
 export interface QueueRequest {
     kind: "http" | "mcp";
     method: string;
@@ -87,6 +91,9 @@ export interface QueueRequest {
     policyMode?: PolicyMode | null;
     /** Redacted snapshot for the QUEUED audit row (policy time-machine). */
     snapshot?: string | null;
+    /** MCP: the server and the tool definition active now; approvals.ts re-checks them at release. */
+    mcpServerId?: string | null;
+    toolSchemaHash?: string | null;
 }
 export type QueueResult = {
     ok: true;

@@ -256,7 +256,63 @@ Every JSON-RPC `tools/call` gets the same rules, payload policies (on `params.ar
   - stdio: `mcp-stdio`
   - Streamable HTTP: `mcp-http`
   - legacy HTTP+SSE for older clients: `GET /mcp/sse` + `POST /mcp/messages?sessionId=…`
+- **Tool definitions are pinned and scanned** before your agent sees them: see [Tool poisoning and rug pulls](#tool-poisoning-and-rug-pulls).
 - **Programmatic use:** `createMcpHttpProxy(gateway, { upstreamUrl })`, `startMcpStdioProxy(gateway, { command, args })`, or `gateway.mcp.check(...)`.
+
+#### Tool poisoning and rug pulls
+
+An MCP server tells your agent what its tools do, and the agent believes it. A server can hide instructions in a description ("tool poisoning"), or serve a harmless definition first and swap it later (a "rug pull"). Mont checks every tool list, on every transport and every plan, before the client sees it. The checks are local and deterministic: no LLM, no network.
+
+```json
+"mcpSecurity": {
+  "rugPull": { "trustOnFirstUse": true, "onChange": "quarantine" },
+  "toolPoisoning": { "action": "quarantine" }
+}
+```
+
+These are the defaults; an existing `config.json` needs no change. They can also be set with `POST /config`.
+
+**Pinning.** Each tool's `name`, `title`, `description`, `inputSchema`, `outputSchema` and `annotations` are hashed (SHA-256 of canonical JSON, so key order does not matter; array order does). With `trustOnFirstUse: false`, no tool is visible or callable until an admin approves it.
+
+`onChange` decides what happens when a pinned definition changes:
+
+| `onChange` | Agent sees the new definition | Calls | Which definition is pinned afterwards | You get |
+|---|---|---|---|---|
+| `quarantine` (default) | no, the tool disappears from the list | blocked | the old one, **until an admin approves** the new one | alert + audit row |
+| `alert` | yes | allowed by your rules | the old one; the tool stays `flagged` | alert + audit row |
+| `approve` | yes | allowed by your rules | **the new one, at once, with no human** | audit row only |
+
+- Use `approve` only for servers you control: it records changes, it does not stop them. A new definition that looks poisoned is never re-pinned automatically; `toolPoisoning.action` handles it.
+- A quarantine stays until someone approves, even if the server goes back to the old definition.
+- A call held for approval is refused at release if the tool's definition changed while it waited, whichever `onChange` you use.
+
+**Scanning.** Every string and property name is checked, at any depth (`$defs`, `items`, `anyOf`, `additionalProperties`, enums, defaults, examples…).
+
+- *Acted on:* invisible, bidirectional and Unicode tag characters (except where emoji, Persian or Indic text needs them); tags such as `<IMPORTANT>` or `<system>`; HTML comments with directives; "ignore previous instructions"; "do not tell the user"; references to `~/.ssh`, `.aws/credentials`, `.env`, `id_rsa` or `/etc/passwd`.
+- *Also acted on:* two different definitions under one name in the same list. All copies are quarantined together, and they cannot be approved until the server is fixed.
+- *Only flagged:* wording honest servers use too, such as "before calling this tool" or a mention of another server's tool.
+
+| `toolPoisoning.action` | Effect |
+|---|---|
+| `quarantine` (default) | the tool is hidden and its calls are blocked |
+| `sanitize` | hidden characters, tags and comments are removed from titles and descriptions. If anything suspicious is left (plain sentences, names, enum values), the tool is quarantined |
+| `monitor` | logged as `WOULD_BLOCK` and forwarded |
+
+**Reviewing.** Open **MCP Tools** in the dashboard, or use the CLI while the gateway runs:
+
+```bash
+npx agent-gateway-sdk tools list
+npx agent-gateway-sdk tools diff "<server-id>" <tool>
+npx agent-gateway-sdk tools approve "<server-id>" <tool> --hash <hash>
+```
+
+An approval names the exact hash you reviewed, so a definition that changes in between is not approved. Approving a flagged definition accepts its findings for that hash only.
+
+- **Monitor mode** (`--monitor`, `MONT_MODE`, or `policyMode` on the tool's rule) covers both features: the tool and its calls are forwarded, and the audit log says `WOULD_BLOCK`. Nothing is re-pinned, so a change seen in monitor mode is quarantined once you enforce. **Lockdown still blocks every call.**
+- **Audit.** Pins, changes, detections and approvals are `TOOL_EVENT` rows (not counted as requests). Every `tools/call` row records `tool_schema_hash`, the definition active at that moment. Both are part of the hash chain, the CSV and the evidence pack.
+- **Server identity.** Pins belong to a server, identified by its command and arguments or its URL (hashed, never stored in clear). If those change, its tools count as new; set `--server-id <name>` to keep the pins.
+- **Upgrading.** Restart *every* gateway process that shares the data folder. An older process does not know the `tool_schema_hash` column and could seal a row with a hash that fails verification.
+- **Not covered:** the server's `instructions`, prompts, resources and tool results. A scanner like this catches known patterns, not every possible wording, so keep approval rules on tools that matter.
 
 ### 4. Data protection in both directions
 
@@ -446,8 +502,9 @@ The image is a multi-stage build on Node 22 (Debian bookworm-slim, glibc, for th
 | Command | Key options |
 |---|---|
 | `start` | `--target <url>`, `--port`, `--host`, `--admin-port`, `--admin-host`, `--data-dir` |
-| `mcp-http` | `--upstream <url>` (required), `--port` (8090), `--host`, `--path` (`/mcp`), `--wait-seconds` (300), `--workspace <slug>`, `--admin-port`, `--admin-host`, `--data-dir` |
-| `mcp-stdio` | `--wait-seconds`, `--admin-port` (skipped if busy), `--no-admin`, `--data-dir` (share it between sessions to share rules and approvals), `--workspace <slug>`, then `-- <server command>` |
+| `mcp-http` | `--upstream <url>` (required), `--port` (8090), `--host`, `--path` (`/mcp`), `--wait-seconds` (300), `--workspace <slug>`, `--server-id <name>`, `--admin-port`, `--admin-host`, `--data-dir` |
+| `mcp-stdio` | `--wait-seconds`, `--admin-port` (skipped if busy), `--no-admin`, `--data-dir` (share it between sessions to share rules and approvals), `--workspace <slug>`, `--server-id <name>`, then `-- <server command>` |
+| `tools` | `list`, `diff <server-id> <tool>` or `approve <server-id> <tool> --hash <hash>`, with `--data-dir` |
 | `--version`, `help` | |
 
 **Signing license keys** (needs your Ed25519 private key; never leaves your machine):

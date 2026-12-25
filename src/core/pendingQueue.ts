@@ -57,6 +57,10 @@ export interface AuditEntry {
   policyMode?: PolicyMode | null;
   /** Redacted request snapshot (see buildSnapshot) for the policy time-machine. */
   snapshot?: string | null;
+  /** MCP: SHA-256 of the tool definition that was active (see toolPins.ts). */
+  toolSchemaHash?: string | null;
+  /** Who decided (TOOL_EVENT approvals; request decisions are written by approvals.ts). */
+  approvedBy?: string | null;
   /**
    * The response will be attached later (payloadCapture.ts): the ledger holds this row unsealed
    * until it is, or until RESPONSE_CAPTURE_GRACE_MS passes.
@@ -98,11 +102,11 @@ export interface Audit {
   logRefusal(e: AuditEntry): Promise<void>;
 }
 
-export function createAudit(ctx: GatewayContext): Audit {
+export function createAudit(ctx: Pick<GatewayContext, "db" | "redactor" | "dbTimeoutMs" | "ledger">): Audit {
   async function logStrict(e: AuditEntry): Promise<number> {
     const write = ctx.db.run(
-      `INSERT INTO agent_logs (timestamp, method, path, status, user_agent, agent_key, action_id, caller_ip, detail, amount, workspace_id, shadow, request_snapshot, end_user, end_user_verified, response_pending, policy_mode)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO agent_logs (timestamp, method, path, status, user_agent, agent_key, action_id, caller_ip, detail, amount, workspace_id, shadow, request_snapshot, end_user, end_user_verified, response_pending, policy_mode, tool_schema_hash, approved_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         new Date().toISOString(),
         e.method,
@@ -121,6 +125,8 @@ export function createAudit(ctx: GatewayContext): Audit {
         verifiedFlag(e.caller),
         e.responsePending ? 1 : null,
         e.policyMode === "monitor" ? "monitor" : null,
+        e.toolSchemaHash ?? null,
+        e.approvedBy ?? null,
       ]
     );
     try {
@@ -152,8 +158,8 @@ export function createAudit(ctx: GatewayContext): Audit {
       const r = await ctx.db.run("UPDATE agent_logs SET status = 'BLOCKED', detail = ?, response_pending = NULL, shadow = NULL, policy_mode = NULL WHERE id = ? AND row_hash IS NULL", [note, id]);
       if (r.changes === 0) {
         await ctx.db.run(
-          `INSERT INTO agent_logs (timestamp, method, path, status, user_agent, agent_key, action_id, caller_ip, detail, amount, workspace_id, end_user, end_user_verified)
-           VALUES (?, ?, ?, 'BLOCKED', ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
+          `INSERT INTO agent_logs (timestamp, method, path, status, user_agent, agent_key, action_id, caller_ip, detail, amount, workspace_id, end_user, end_user_verified, tool_schema_hash)
+           VALUES (?, ?, ?, 'BLOCKED', ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`,
           [
             new Date().toISOString(),
             e.method,
@@ -166,6 +172,7 @@ export function createAudit(ctx: GatewayContext): Audit {
             e.workspaceId ?? DEFAULT_WORKSPACE_ID,
             e.caller?.endUser ?? null,
             verifiedFlag(e.caller),
+            e.toolSchemaHash ?? null,
           ]
         );
       }
@@ -207,6 +214,9 @@ export interface QueueRequest {
   policyMode?: PolicyMode | null;
   /** Redacted snapshot for the QUEUED audit row (policy time-machine). */
   snapshot?: string | null;
+  /** MCP: the server and the tool definition active now; approvals.ts re-checks them at release. */
+  mcpServerId?: string | null;
+  toolSchemaHash?: string | null;
 }
 
 export type QueueResult =
@@ -257,8 +267,8 @@ export async function queuePending(ctx: GatewayContext, audit: Audit, q: QueueRe
   const insert = ctx.db.run(
     `INSERT INTO pending_actions
        (timestamp, method, path, headers, body, status, expires_at, agent_key, encrypted_payload,
-        query_json, caller_ip, caller_ua, agent_key_id, agent_key_prefix, agent_reason, matched_policy, kind, owner, workspace_id, end_user, end_user_verified, policy_mode)
-     VALUES (?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        query_json, caller_ip, caller_ua, agent_key_id, agent_key_prefix, agent_reason, matched_policy, kind, owner, workspace_id, end_user, end_user_verified, policy_mode, mcp_server_id, tool_schema_hash)
+     VALUES (?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       queuedAt,
       q.method,
@@ -281,6 +291,8 @@ export async function queuePending(ctx: GatewayContext, audit: Audit, q: QueueRe
       q.caller.endUser ?? null,
       verifiedFlag(q.caller),
       q.policyMode === "monitor" ? "monitor" : null,
+      q.mcpServerId ?? null,
+      q.toolSchemaHash ?? null,
     ]
   );
 
@@ -315,6 +327,7 @@ export async function queuePending(ctx: GatewayContext, audit: Audit, q: QueueRe
       amount: q.amount ?? null,
       workspaceId: wsId,
       snapshot: q.snapshot ?? null,
+      toolSchemaHash: q.toolSchemaHash ?? null,
     });
   } catch (err) {
     discard(inserted.lastID);

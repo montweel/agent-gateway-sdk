@@ -3,7 +3,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.inspectMcpResult = exports.inspectResponseBody = exports.GENESIS_HASH = exports.computeRowHash = exports.featuresFor = exports.signLicenseV2 = exports.verifyLicenseKey = exports.applyPreset = exports.POLICY_PRESETS = exports.createRedactor = exports.readPersistedListenPort = exports.signWebhookBody = exports.validatePolicies = exports.evaluateRule = void 0;
+exports.canonicalJson = exports.scanDescriptor = exports.inspectMcpResult = exports.inspectResponseBody = exports.GENESIS_HASH = exports.computeRowHash = exports.featuresFor = exports.signLicenseV2 = exports.verifyLicenseKey = exports.applyPreset = exports.POLICY_PRESETS = exports.createRedactor = exports.readPersistedListenPort = exports.signWebhookBody = exports.validatePolicies = exports.evaluateRule = void 0;
 exports.createAgentGateway = createAgentGateway;
 /**
  * agent-gateway-sdk: gateway core
@@ -25,6 +25,8 @@ exports.createAgentGateway = createAgentGateway;
  *   proxy.ts        forwards allowed requests to targetUrl
  *   interceptor.ts  the /api/* guard (rate limit -> key -> kill-switch -> rules/policies -> block/queue/allow)
  *   policyMode.ts   v2.3 enforce / monitor (dry run) mode, gateway-wide and per rule
+ *   toolPins.ts     v2.3 MCP tool pinning (rug-pull detection): pins, verdicts, diffs, approval
+ *   toolScanner.ts  v2.3 static tool-poisoning scanner
  *   policy.ts       deterministic payload policy engine (body/query/headers tiers)
  *   approvals.ts    approval state machine, replay, revoke & block, rollback webhook
  *   approvalSigning.ts  HMAC-SHA256 one-click approval links
@@ -70,6 +72,7 @@ const adminRouter_1 = require("./adminRouter");
 const discovery_1 = require("./discovery");
 const workspaces_1 = require("./workspaces");
 const auditLedger_1 = require("./auditLedger");
+const toolPins_1 = require("./toolPins");
 const policyMode_1 = require("./policyMode");
 var policy_1 = require("./policy");
 Object.defineProperty(exports, "evaluateRule", { enumerable: true, get: function () { return policy_1.evaluateRule; } });
@@ -93,6 +96,10 @@ Object.defineProperty(exports, "GENESIS_HASH", { enumerable: true, get: function
 var responseGuard_1 = require("./responseGuard");
 Object.defineProperty(exports, "inspectResponseBody", { enumerable: true, get: function () { return responseGuard_1.inspectResponseBody; } });
 Object.defineProperty(exports, "inspectMcpResult", { enumerable: true, get: function () { return responseGuard_1.inspectMcpResult; } });
+var toolScanner_1 = require("./toolScanner");
+Object.defineProperty(exports, "scanDescriptor", { enumerable: true, get: function () { return toolScanner_1.scanDescriptor; } });
+var toolPins_2 = require("./toolPins");
+Object.defineProperty(exports, "canonicalJson", { enumerable: true, get: function () { return toolPins_2.canonicalJson; } });
 function createAgentGateway(options = {}) {
     const port = options.port ?? 3000;
     const rulesPath = options.rulesPath ?? path_1.default.resolve(process.cwd(), "rules.json");
@@ -230,6 +237,7 @@ function createAgentGateway(options = {}) {
     ctx.bridges = (0, notify_2.createApprovalBridges)(ctx, endpoints);
     ctx.guards = (0, guards_1.createGuards)(ctx);
     ctx.alerts = (0, alerts_1.createAlerts)(ctx, alertIntervalMs);
+    ctx.toolPins = (0, toolPins_1.createToolPins)(ctx);
     settings.onChange(() => ctx.bridges.kick());
     emergency.onChange((state, previous) => {
         console.log(`[agent-gateway] Emergency mode: ${previous.mode} -> ${state.mode}${state.changedBy ? ` (by ${state.changedBy})` : ""}`);

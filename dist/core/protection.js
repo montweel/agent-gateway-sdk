@@ -29,7 +29,7 @@ async function buildSummary(ctx, hours, workspaceId = null) {
             SUM(CASE WHEN status IN ('WOULD_BLOCK', 'WOULD_REQUIRE_APPROVAL') THEN amount END) AS monitored
      FROM agent_logs WHERE timestamp >= ? AND amount IS NOT NULL${wf.sql}`, [since, ...wf.params]);
     const shadow = await ctx.db.get(`SELECT SUM(CASE WHEN shadow = 'BLOCK' THEN 1 ELSE 0 END) AS block, SUM(CASE WHEN shadow = 'APPROVAL' THEN 1 ELSE 0 END) AS hold
-     FROM agent_logs WHERE timestamp >= ? AND shadow IS NOT NULL${wf.sql}`, [since, ...wf.params]);
+     FROM agent_logs WHERE timestamp >= ? AND shadow IS NOT NULL AND status != 'TOOL_EVENT'${wf.sql}`, [since, ...wf.params]);
     const pf = workspaceFilter(workspaceId);
     const pending = await ctx.db.get(`SELECT COUNT(*) AS n FROM pending_actions WHERE status = 'PENDING'${pf.sql}`, pf.params);
     const topBlocked = await ctx.db.all(`SELECT method, path, COUNT(*) AS count FROM agent_logs

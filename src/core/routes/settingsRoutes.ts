@@ -17,7 +17,7 @@ import {
 import type { BudgetSpec, DedupeSpec, PolicyTier, Rule } from "../types";
 import { validateBudget, validateDedupe, validatePolicies } from "../policy";
 import { requireWorkspace } from "./scope";
-import { cleanRedactKeys } from "../config";
+import { cleanRedactKeys, parseMcpSecurity } from "../config";
 import { maskSecret } from "../secretMask";
 
 /** Adds rateLimit to a rule only when it is a real limit, so rules.json stays clean. */
@@ -104,6 +104,7 @@ export function registerSettingsRoutes(router: Router, ctx: GatewayContext): voi
       ssoUserHeader?: unknown;
       ssoRoleHeader?: unknown;
       audit?: unknown;
+      mcpSecurity?: unknown;
     };
     const current: GatewayConfig = configStore.load();
     const updated: GatewayConfig = { ...current };
@@ -180,6 +181,15 @@ export function registerSettingsRoutes(router: Router, ctx: GatewayContext): voi
         audit.redactKeys = cleanRedactKeys(a.redactKeys) ?? [];
       }
       updated.audit = audit;
+    }
+
+    if (input.mcpSecurity !== undefined) {
+      const parsed = parseMcpSecurity(input.mcpSecurity, current.mcpSecurity); // omitted keys keep their value
+      if (parsed.problems.length) {
+        sendError(res, 400, "Bad Request", `${parsed.problems.join("; ")}.`);
+        return;
+      }
+      updated.mcpSecurity = parsed.config;
     }
 
     // Trusted Identity Proxy (SSO) is a Pro feature. Re-saving an unchanged SSO setup

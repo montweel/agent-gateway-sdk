@@ -29,6 +29,8 @@ export interface EvidenceLog {
     shadow: string | null;
     /** "monitor" = decided in monitor mode (dry run): a WOULD_* status was forwarded, not stopped. */
     policyMode: "enforce" | "monitor";
+    /** MCP: SHA-256 of the tool definition that was active when the call was decided. */
+    toolSchemaHash: string | null;
     request: unknown;
     response: unknown;
     approverEdit: {

@@ -13,7 +13,7 @@ const CREATE_AGENT_LOGS_SQL = `
     timestamp TEXT NOT NULL,
     method TEXT NOT NULL,
     path TEXT NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ('ALLOWED', 'BLOCKED', 'QUEUED', 'RATE_LIMITED', 'APPROVED', 'REJECTED', 'RESPONSE_BLOCKED', 'RESPONSE_SCRUBBED', 'WOULD_BLOCK', 'WOULD_REQUIRE_APPROVAL')),
+    status TEXT NOT NULL CHECK (status IN ('ALLOWED', 'BLOCKED', 'QUEUED', 'RATE_LIMITED', 'APPROVED', 'REJECTED', 'RESPONSE_BLOCKED', 'RESPONSE_SCRUBBED', 'WOULD_BLOCK', 'WOULD_REQUIRE_APPROVAL', 'TOOL_EVENT')),
     user_agent TEXT,
     agent_key TEXT,
     action_id INTEGER,
@@ -32,11 +32,30 @@ const CREATE_AGENT_LOGS_SQL = `
     response_payload TEXT,
     response_pending INTEGER,
     end_user_verified INTEGER,
-    policy_mode TEXT
+    policy_mode TEXT,
+    tool_schema_hash TEXT
+  )
+`;
+// v2.3 MCP tool pinning: one row per tool of each MCP server. See toolPins.ts.
+const CREATE_TOOL_PINS_SQL = `
+  CREATE TABLE IF NOT EXISTS tool_schema_pins (
+    server_id TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    schema_hash TEXT NOT NULL,
+    raw_descriptor TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('approved', 'quarantined', 'flagged')),
+    first_seen_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    pending_hash TEXT,
+    pending_descriptor TEXT,
+    observed_hash TEXT NOT NULL,
+    findings TEXT NOT NULL,
+    approved_by TEXT,
+    PRIMARY KEY (server_id, tool_name)
   )
 `;
 /** Every status the code writes must be in the table's CHECK. */
-const AGENT_LOG_STATUSES = ["QUEUED", "RATE_LIMITED", "APPROVED", "REJECTED", "RESPONSE_BLOCKED", "RESPONSE_SCRUBBED", "WOULD_BLOCK", "WOULD_REQUIRE_APPROVAL"];
+const AGENT_LOG_STATUSES = ["QUEUED", "RATE_LIMITED", "APPROVED", "REJECTED", "RESPONSE_BLOCKED", "RESPONSE_SCRUBBED", "WOULD_BLOCK", "WOULD_REQUIRE_APPROVAL", "TOOL_EVENT"];
 const agentLogsCurrent = (sql) => AGENT_LOG_STATUSES.every((s) => sql.includes(`'${s}'`));
 // v2.0 multi-tenant workspaces. Row 1 is the "default" workspace: rules.json, config.json's
 // targetUrl and the global notification settings, so a v1.x install keeps working unchanged.
@@ -99,6 +118,8 @@ const AGENT_LOGS_EXTRA_COLUMNS = {
     end_user_verified: "INTEGER",
     // v2.3: "monitor" on rows decided in monitor mode, else NULL (enforced). Hashed when set.
     policy_mode: "TEXT",
+    // v2.3: SHA-256 of the MCP tool definition that was active. NULL for HTTP and unlisted tools. Hashed when set.
+    tool_schema_hash: "TEXT",
 };
 const PENDING_EXTRA_COLUMNS = {
     expires_at: "INTEGER",
@@ -125,6 +146,9 @@ const PENDING_EXTRA_COLUMNS = {
     // v2.3: "monitor" when the emergency switch held a request whose rule was in monitor mode; NULL =
     // held while enforced. approvals.ts only waives a rule's BLOCK for the former.
     policy_mode: "TEXT",
+    // v2.3: which MCP server a held call is for, and the tool definition active when it was held.
+    mcp_server_id: "TEXT",
+    tool_schema_hash: "TEXT",
 };
 const CREATE_BLOCKED_CALLERS_SQL = `
   CREATE TABLE IF NOT EXISTS blocked_callers (
@@ -171,7 +195,9 @@ const CREATE_PENDING_ACTIONS_SQL = `
     patch_encrypted TEXT,
     end_user TEXT,
     end_user_verified INTEGER,
-    policy_mode TEXT
+    policy_mode TEXT,
+    mcp_server_id TEXT,
+    tool_schema_hash TEXT
   )
 `;
 const CREATE_USERS_SQL = `
@@ -332,6 +358,7 @@ function createDatabase(dbPath) {
         // Kill-switch list (Revoke & Block Caller).
         await run(CREATE_BLOCKED_CALLERS_SQL);
         await run(CREATE_GUARD_LEDGER_SQL);
+        await run(CREATE_TOOL_PINS_SQL);
         await run("CREATE INDEX IF NOT EXISTS idx_guard_ledger_lookup ON guard_ledger(rule_key, kind, ts)");
         await run("CREATE INDEX IF NOT EXISTS idx_guard_ledger_fp ON guard_ledger(rule_key, fingerprint)");
         // A decided or expired action must not keep its secrets.

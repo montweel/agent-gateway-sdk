@@ -19,7 +19,7 @@ const payloadCapture_1 = require("./payloadCapture");
 /**
  * Who decided, as recorded in agent_logs.approved_by and shown to auditors. `actor` is the raw
  * decider id used everywhere else (decided_by, API responses): the dashboard account, "sso:<user>",
- * "telegram:@user", "slack:<user>", "mobile-link" (signed link) or "auto:caller-blocked-by:<actor>".
+ * "cli:<os user>", "telegram:@user", "slack:<user>", "mobile-link" (signed link) or "auto:caller-blocked-by:<actor>".
  */
 function approverLabel(actor) {
     if (actor === "api-token-admin" || actor === "admin")
@@ -28,6 +28,8 @@ function approverLabel(actor) {
         return "Admin (Signed link)";
     if (actor.startsWith("sso:"))
         return `${actor.slice(4)} (SSO)`;
+    if (actor.startsWith("cli:"))
+        return `${actor.slice(4)} (CLI)`;
     if (actor.startsWith("telegram:"))
         return `Admin (Telegram ${actor.slice(9)})`;
     if (actor.startsWith("slack:"))
@@ -102,8 +104,8 @@ function createApprovalService(ctx) {
     const wsIdOf = (row) => row.workspace_id ?? constants_1.DEFAULT_WORKSPACE_ID;
     async function logDecision(row, status, actorName, detail, payloads = { original: null, modified: null }) {
         await db.run(`INSERT INTO agent_logs (timestamp, method, path, status, user_agent, agent_key, action_id, caller_ip, detail, amount, workspace_id, original_payload, modified_payload,
-                               end_user, end_user_verified, approved_by, response_payload)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
+                               end_user, end_user_verified, approved_by, response_payload, tool_schema_hash)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
             new Date().toISOString(),
             row.method,
             row.path,
@@ -124,6 +126,7 @@ function createApprovalService(ctx) {
             // shared-secret check, chat users only from the configured chat), never a raw header.
             status === "APPROVED" || status === "REJECTED" ? approverLabel(actorName) : null,
             payloads.response ?? null,
+            row.tool_schema_hash ?? null,
         ]);
         ctx.ledger.kick();
     }
@@ -376,6 +379,16 @@ function createApprovalService(ctx) {
         // with --monitor, or by a monitoring process that shares the database), its rule is monitored
         // right now, and the real path is known.
         const monitored = row.policy_mode === "monitor" && !req.usedRedactedCopy && ctx.policyMode.forRule(entry?.rule) === "monitor";
+        // The human approved a call to the tool as it was defined when the call was held. If the MCP server
+        // has changed the definition since, or it is quarantined now, that approval no longer covers it.
+        if (row.kind === "mcp" && row.mcp_server_id && !monitored) {
+            const pin = await ctx.toolPins.forCall(row.mcp_server_id, req.path.slice(constants_1.MCP_TOOL_PATH_PREFIX.length));
+            const changed = row.tool_schema_hash !== null && pin.hash !== row.tool_schema_hash;
+            if (pin.block || changed) {
+                const why = changed ? "its definition changed while this call was waiting" : pin.block.reason;
+                return refuse(err(409, "Conflict", `The MCP tool for action ${id} cannot run: ${why}. Review it under MCP Tools, reject this call and have the agent send it again.`, { blockedBy: "tool-pin" }));
+            }
+        }
         if (!entry && !monitored) {
             return refuse(err(409, "Conflict", `${row.method} ${rulePath} no longer has a rule (default deny), so this action cannot run. Reject it instead.`));
         }

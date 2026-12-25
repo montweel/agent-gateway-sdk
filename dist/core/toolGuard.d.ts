@@ -26,11 +26,26 @@ export interface ToolCallRequest {
     agentReason?: string | null;
     /** Workspace slug (x-mont-workspace header, /w/<slug>/ mount, or the proxy's --workspace option). */
     workspace?: string | null;
+    /**
+     * The MCP server the tool belongs to, as passed to inspectToolsList. Needed for tool pinning; without
+     * it the definition is not checked (and with rugPull.trustOnFirstUse off, the call is refused).
+     */
+    serverId?: string | null;
+}
+export interface ToolsListRequest {
+    serverId: string;
+    caller: {
+        ip: string;
+        userAgent: string;
+        agentKey?: string | null;
+    };
+    workspace?: string | null;
 }
 export type GuardResult = {
     decision: "ALLOW";
     ruleKey: string;
     workspaceId: number;
+    toolSchemaHash: string | null;
 } | {
     decision: "BLOCK";
     reason: string;
@@ -43,7 +58,16 @@ export type GuardResult = {
     actionId: number;
     expiresAt: number;
     workspaceId: number;
+    toolSchemaHash: string | null;
+    monitored: boolean;
 };
+/** The held call's tool as it was when check() answered PENDING, for a last pin check before it runs. */
+export interface HeldTool {
+    serverId: string;
+    toolName: string;
+    toolSchemaHash: string | null;
+    monitored: boolean;
+}
 /** The approver's edited tool arguments ("Edit & Approve"). */
 export interface ExecuteOverride {
     arguments: unknown;
@@ -94,6 +118,7 @@ export interface McpGuard {
     awaitDecision<T>(actionId: number, opts: {
         timeoutMs: number;
         signal?: AbortSignal;
+        tool?: HeldTool;
     }, execute: (override?: ExecuteOverride) => Promise<ExecuteOutcome<T>>): Promise<WaitResult<T>>;
     /**
      * Outbound response guard for a tool's result (bulk dumps, secrets). Synchronous so transports
@@ -104,7 +129,15 @@ export interface McpGuard {
         workspaceId: number;
         callerIp: string;
         userAgent: string;
+        toolSchemaHash?: string | null;
     }, result: unknown): ResultInspection;
+    /**
+     * Tool pinning and poisoning detection for one tools/list result (or page), BEFORE the client sees
+     * it. Resolves with the result to forward; rejects when it could not be checked (do not forward it).
+     */
+    inspectToolsList<T extends {
+        tools: unknown[];
+    }>(req: ToolsListRequest, result: T): Promise<T>;
     /** "MCP /api/mcp/tools/<name>" */
     ruleKeyFor(toolName: string): string;
 }

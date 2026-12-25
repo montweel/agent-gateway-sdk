@@ -18,6 +18,7 @@ import type { Alerts } from "./alerts";
 import type { WorkspaceStore } from "./workspaces";
 import type { AuditLedger } from "./auditLedger";
 import type { PolicyModeResolver } from "./policyMode";
+import type { ToolPins } from "./toolPins";
 
 /** First-boot owner creation key. Lives in memory only; cleared once an owner exists. */
 export interface SetupState {
@@ -68,4 +69,6 @@ export interface GatewayContext {
   workspaces: WorkspaceStore;
   /** v2.0 hash-chained, tamper-evident audit ledger over agent_logs. */
   ledger: AuditLedger;
+  /** v2.3 MCP tool pinning and poisoning detection. */
+  toolPins: ToolPins;
 }

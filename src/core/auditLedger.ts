@@ -27,6 +27,11 @@ import { RESPONSE_CAPTURE_GRACE_MS } from "./constants";
  * on a sealed row breaks the chain. (A pre-2.3 process does not know the column: do not let one
  * share the database once monitor mode is in use.)
  *
+ * MCP tool pinning (v2.3): a row with tool_schema_hash gets one more tagged element,
+ * ["tool_schema_hash", "<sha256>"]. Rows without it (HTTP, tools never listed, everything written
+ * before v2.3) hash exactly as before. The same warning applies: every process sharing the database
+ * must know the column, or it seals such rows with a hash that does not verify.
+ *
  * Response capture: an ALLOWED row is written BEFORE the request is forwarded (fail-closed), so its
  * response arrives later. Such a row is written with response_pending = 1; the sealer stops at it
  * (rows are always sealed in id order) until the response lands or RESPONSE_CAPTURE_GRACE_MS
@@ -75,6 +80,7 @@ export interface LedgerRow {
   approved_by: string | null;
   response_payload: string | null;
   policy_mode: string | null;
+  tool_schema_hash: string | null;
   /** Not hashed: 1 while the row waits for its response (see the header comment). */
   response_pending: number | null;
   prev_hash: string | null;
@@ -82,9 +88,9 @@ export interface LedgerRow {
 }
 
 const LEDGER_COLUMNS =
-  "id, timestamp, method, path, status, user_agent, agent_key, action_id, caller_ip, detail, amount, workspace_id, shadow, request_snapshot, original_payload, modified_payload, end_user, end_user_verified, approved_by, response_payload, policy_mode, response_pending, prev_hash, row_hash";
+  "id, timestamp, method, path, status, user_agent, agent_key, action_id, caller_ip, detail, amount, workspace_id, shadow, request_snapshot, original_payload, modified_payload, end_user, end_user_verified, approved_by, response_payload, policy_mode, tool_schema_hash, response_pending, prev_hash, row_hash";
 
-type Attribution = "end_user" | "end_user_verified" | "approved_by" | "response_payload" | "policy_mode";
+type Attribution = "end_user" | "end_user_verified" | "approved_by" | "response_payload" | "policy_mode" | "tool_schema_hash";
 type HashInput = Omit<LedgerRow, "prev_hash" | "row_hash" | "response_pending" | Attribution> & Partial<Pick<LedgerRow, Attribution>>;
 
 export function computeRowHash(prevHash: string, r: HashInput): string {
@@ -112,6 +118,7 @@ export function computeRowHash(prevHash: string, r: HashInput): string {
     fields.push(attribution);
   }
   if (r.policy_mode) fields.push(["policy_mode", r.policy_mode]);
+  if (r.tool_schema_hash) fields.push(["tool_schema_hash", r.tool_schema_hash]);
   const canonical = JSON.stringify(fields);
   return crypto.createHash("sha256").update(`${prevHash}\n${canonical}`, "utf8").digest("hex");
 }

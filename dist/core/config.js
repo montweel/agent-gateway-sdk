@@ -1,6 +1,7 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.cleanRedactKeys = cleanRedactKeys;
+exports.parseMcpSecurity = parseMcpSecurity;
 exports.createConfigStore = createConfigStore;
 const constants_1 = require("./constants");
 const crypto_1 = require("./crypto");
@@ -46,6 +47,45 @@ function parseAuditConfig(value) {
         out.complianceFrameworks = frameworks;
     return out;
 }
+const plainObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+/**
+ * config.json "mcpSecurity" over `base`. A missing key keeps the base value; an invalid or unknown one
+ * is listed in `problems` and otherwise ignored.
+ */
+function parseMcpSecurity(value, base = constants_1.DEFAULT_CONFIG.mcpSecurity) {
+    const config = { rugPull: { ...base.rugPull }, toolPoisoning: { ...base.toolPoisoning } };
+    const problems = [];
+    const section = (parent, name, keys) => {
+        if (parent === undefined)
+            return {};
+        if (!plainObject(parent)) {
+            problems.push(`${name} must be an object`);
+            return {};
+        }
+        for (const k of Object.keys(parent))
+            if (!keys.includes(k))
+                problems.push(`${name}.${k} is not a known setting`);
+        return parent;
+    };
+    const choice = (v, name, allowed, fallback) => {
+        if (v === undefined)
+            return fallback;
+        if (allowed.includes(v))
+            return v;
+        problems.push(`${name} must be one of ${allowed.join(", ")}`);
+        return fallback;
+    };
+    const root = section(value, "mcpSecurity", ["rugPull", "toolPoisoning"]);
+    const rug = section(root.rugPull, "mcpSecurity.rugPull", ["trustOnFirstUse", "onChange"]);
+    const poison = section(root.toolPoisoning, "mcpSecurity.toolPoisoning", ["action"]);
+    if (typeof rug.trustOnFirstUse === "boolean")
+        config.rugPull.trustOnFirstUse = rug.trustOnFirstUse;
+    else if (rug.trustOnFirstUse !== undefined)
+        problems.push("mcpSecurity.rugPull.trustOnFirstUse must be true or false");
+    config.rugPull.onChange = choice(rug.onChange, "mcpSecurity.rugPull.onChange", ["quarantine", "alert", "approve"], config.rugPull.onChange);
+    config.toolPoisoning.action = choice(poison.action, "mcpSecurity.toolPoisoning.action", ["quarantine", "sanitize", "monitor"], config.toolPoisoning.action);
+    return { config, problems };
+}
 const newSecret = () => (0, crypto_1.randomHex)(32);
 const validSecret = (v) => typeof v === "string" && v.length >= 32;
 function createConfigStore(configPath, options) {
@@ -60,6 +100,9 @@ function createConfigStore(configPath, options) {
             const mode = parsed.mode;
             if (mode !== undefined && !(0, policyMode_1.isPolicyMode)(mode)) {
                 console.error('config.json "mode" must be "enforce" or "monitor"; it is ignored.');
+            }
+            for (const p of parseMcpSecurity(parsed.mcpSecurity).problems) {
+                console.error(`config.json: ${p}; it is ignored.`);
             }
             return { raw: parsed, parseError: false };
         }
@@ -110,6 +153,7 @@ function createConfigStore(configPath, options) {
             ssoUserHeader: cleanHeaderName(raw.ssoUserHeader, constants_1.DEFAULT_CONFIG.ssoUserHeader),
             ssoRoleHeader: cleanHeaderName(raw.ssoRoleHeader, constants_1.DEFAULT_CONFIG.ssoRoleHeader),
             audit: parseAuditConfig(raw.audit),
+            mcpSecurity: parseMcpSecurity(raw.mcpSecurity).config,
         };
     }
     function save(config) {
@@ -130,6 +174,9 @@ function createConfigStore(configPath, options) {
                 ...(config.audit.complianceFrameworks ? { complianceFrameworks: [...config.audit.complianceFrameworks] } : {}),
             },
         };
+        // Written only once it says something, so an existing config.json does not grow a new section.
+        if (JSON.stringify(config.mcpSecurity) !== JSON.stringify(parseMcpSecurity(raw.mcpSecurity).config))
+            merged.mcpSecurity = config.mcpSecurity;
         if (secret)
             merged.ssoSharedSecret = secret;
         persist(merged);

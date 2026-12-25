@@ -53,6 +53,7 @@ interface PackRow {
   amount: number | null;
   shadow: string | null;
   policy_mode: string | null;
+  tool_schema_hash: string | null;
   end_user: string | null;
   end_user_verified: number | null;
   approved_by: string | null;
@@ -87,6 +88,8 @@ export interface EvidenceLog {
   shadow: string | null;
   /** "monitor" = decided in monitor mode (dry run): a WOULD_* status was forwarded, not stopped. */
   policyMode: "enforce" | "monitor";
+  /** MCP: SHA-256 of the tool definition that was active when the call was decided. */
+  toolSchemaHash: string | null;
   request: unknown;
   response: unknown;
   approverEdit: { original: unknown; modified: unknown } | null;
@@ -159,6 +162,7 @@ function emptyCounts(): Counts {
 }
 
 function tally(c: Counts, r: PackRow): void {
+  if (r.status === "TOOL_EVENT") return; // a tool definition was pinned or reviewed: not a request
   // Human decision rows record what happened to a request already counted when it was queued.
   if (!isDecisionRow(r)) c.total++;
   switch (r.status) {
@@ -252,13 +256,14 @@ function toLog(ctx: GatewayContext, r: PackRow): EvidenceLog {
     status: r.status,
     actionId: r.action_id,
     // approved_by holds whoever decided: an approver on APPROVED rows, a rejecter on REJECTED rows.
-    approvedBy: r.status === "APPROVED" ? r.approved_by : null,
+    approvedBy: r.status === "APPROVED" || r.status === "TOOL_EVENT" ? r.approved_by : null,
     rejectedBy: r.status === "REJECTED" ? r.approved_by : null,
     decidedBy: isDecisionRow(r) ? (r.user_agent ?? "").slice("decided_by:".length) : null,
     detail: r.detail,
     amount: r.amount,
     shadow: r.shadow,
     policyMode: r.policy_mode === "monitor" ? "monitor" : "enforce",
+    toolSchemaHash: r.tool_schema_hash,
     request,
     response: parseMaybe(r.response_payload),
     approverEdit: r.original_payload || r.modified_payload ? { original: parseMaybe(r.original_payload), modified: parseMaybe(r.modified_payload) } : null,
@@ -305,6 +310,7 @@ function buildPolicySnapshot(ctx: GatewayContext, scoped: Workspace | null): Rec
       rules: ctx.workspaces.rules(ws.id),
     })),
     audit: config.audit,
+    mcpSecurity: config.mcpSecurity,
     privacy: settings.privacy,
     responseGuard: settings.responseGuard,
     access: {
@@ -352,7 +358,7 @@ export async function buildEvidenceBundle(ctx: GatewayContext, scoped: Workspace
   const verification = await ctx.ledger.verify();
 
   const wf = workspaceFilter(scoped?.id ?? null);
-  let sql = `SELECT id, timestamp, workspace_id, method, path, status, agent_key, caller_ip, user_agent, action_id, detail, amount, shadow, policy_mode,
+  let sql = `SELECT id, timestamp, workspace_id, method, path, status, agent_key, caller_ip, user_agent, action_id, detail, amount, shadow, policy_mode, tool_schema_hash,
                     end_user, end_user_verified, approved_by, request_snapshot, response_payload, original_payload, modified_payload, prev_hash, row_hash
              FROM agent_logs WHERE 1=1${wf.sql}`;
   const params: unknown[] = [...wf.params];

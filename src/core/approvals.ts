@@ -1,7 +1,7 @@
 import type { GatewayContext } from "./context";
 import type { BlockedCallerRow, PendingRow } from "./types";
 import type { NewBlock } from "./callerBlocklist";
-import { DEFAULT_WORKSPACE_ID, MAX_PENDING_BODY_BYTES, NO_BODY_METHODS, REDACTED, REPLAY_HEADER, ROLLBACK_TIMEOUT_MS, UPSTREAM_TIMEOUT_MS } from "./constants";
+import { DEFAULT_WORKSPACE_ID, MAX_PENDING_BODY_BYTES, MCP_TOOL_PATH_PREFIX, NO_BODY_METHODS, REDACTED, REPLAY_HEADER, ROLLBACK_TIMEOUT_MS, UPSTREAM_TIMEOUT_MS } from "./constants";
 import { decryptPayload, encryptPayload } from "./crypto";
 import { evaluateRule } from "./policy";
 import { isTimeoutError, readCapped } from "./proxy";
@@ -64,12 +64,13 @@ export interface ApprovalService {
 /**
  * Who decided, as recorded in agent_logs.approved_by and shown to auditors. `actor` is the raw
  * decider id used everywhere else (decided_by, API responses): the dashboard account, "sso:<user>",
- * "telegram:@user", "slack:<user>", "mobile-link" (signed link) or "auto:caller-blocked-by:<actor>".
+ * "cli:<os user>", "telegram:@user", "slack:<user>", "mobile-link" (signed link) or "auto:caller-blocked-by:<actor>".
  */
 export function approverLabel(actor: string): string {
   if (actor === "api-token-admin" || actor === "admin") return "Admin (Dashboard)";
   if (actor === "mobile-link") return "Admin (Signed link)";
   if (actor.startsWith("sso:")) return `${actor.slice(4)} (SSO)`;
+  if (actor.startsWith("cli:")) return `${actor.slice(4)} (CLI)`;
   if (actor.startsWith("telegram:")) return `Admin (Telegram ${actor.slice(9)})`;
   if (actor.startsWith("slack:")) return `Admin (Slack ${actor.slice(6)})`;
   const AUTO = "auto:caller-blocked-by:";
@@ -174,8 +175,8 @@ export function createApprovalService(ctx: GatewayContext): ApprovalService {
   ): Promise<void> {
     await db.run(
       `INSERT INTO agent_logs (timestamp, method, path, status, user_agent, agent_key, action_id, caller_ip, detail, amount, workspace_id, original_payload, modified_payload,
-                               end_user, end_user_verified, approved_by, response_payload)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                               end_user, end_user_verified, approved_by, response_payload, tool_schema_hash)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         new Date().toISOString(),
         row.method,
@@ -197,6 +198,7 @@ export function createApprovalService(ctx: GatewayContext): ApprovalService {
         // shared-secret check, chat users only from the configured chat), never a raw header.
         status === "APPROVED" || status === "REJECTED" ? approverLabel(actorName) : null,
         payloads.response ?? null,
+        row.tool_schema_hash ?? null,
       ]
     );
     ctx.ledger.kick();
@@ -458,6 +460,16 @@ export function createApprovalService(ctx: GatewayContext): ApprovalService {
     // with --monitor, or by a monitoring process that shares the database), its rule is monitored
     // right now, and the real path is known.
     const monitored = row.policy_mode === "monitor" && !req.usedRedactedCopy && ctx.policyMode.forRule(entry?.rule) === "monitor";
+    // The human approved a call to the tool as it was defined when the call was held. If the MCP server
+    // has changed the definition since, or it is quarantined now, that approval no longer covers it.
+    if (row.kind === "mcp" && row.mcp_server_id && !monitored) {
+      const pin = await ctx.toolPins.forCall(row.mcp_server_id, req.path.slice(MCP_TOOL_PATH_PREFIX.length));
+      const changed = row.tool_schema_hash !== null && pin.hash !== row.tool_schema_hash;
+      if (pin.block || changed) {
+        const why = changed ? "its definition changed while this call was waiting" : pin.block!.reason;
+        return refuse(err(409, "Conflict", `The MCP tool for action ${id} cannot run: ${why}. Review it under MCP Tools, reject this call and have the agent send it again.`, { blockedBy: "tool-pin" }));
+      }
+    }
     if (!entry && !monitored) {
       return refuse(err(409, "Conflict", `${row.method} ${rulePath} no longer has a rule (default deny), so this action cannot run. Reject it instead.`));
     }

@@ -191,6 +191,26 @@ export interface GatewayConfig {
     ssoRoleHeader: string;
     /** Compliance audit trail options (config.json "audit"). */
     audit: AuditConfig;
+    /** MCP tool pinning and poisoning detection (config.json "mcpSecurity"). See toolPins.ts. */
+    mcpSecurity: McpSecurityConfig;
+}
+export interface McpSecurityConfig {
+    rugPull: {
+        /** true (default): a tool's first clean definition is trusted. false: nothing is, until an admin approves it. */
+        trustOnFirstUse: boolean;
+        /**
+         * When a pinned tool's definition changes:
+         * "quarantine" (default): hidden from tools/list and calls blocked until an admin approves.
+         * "alert":   the new definition is forwarded, flagged and alerted; the pin does NOT move.
+         * "approve": the new definition is forwarded and becomes the pin at once; audited, no alert.
+         * Whatever the choice, a new definition that looks poisoned is handled by toolPoisoning.action.
+         */
+        onChange: "quarantine" | "alert" | "approve";
+    };
+    toolPoisoning: {
+        /** "quarantine" (default), "sanitize" (strip hidden text and tags, else quarantine) or "monitor" (log only). */
+        action: "quarantine" | "sanitize" | "monitor";
+    };
 }
 export interface AuditConfig {
     /**
@@ -315,7 +335,9 @@ export type LogStatus = "ALLOWED" | "BLOCKED" | "QUEUED" | "RATE_LIMITED" | "APP
 /** Monitor mode: the request was FORWARDED; enforced, it would have been refused. */
  | "WOULD_BLOCK"
 /** Monitor mode: the request was FORWARDED; enforced, it would have waited for a human. */
- | "WOULD_REQUIRE_APPROVAL";
+ | "WOULD_REQUIRE_APPROVAL"
+/** Not a request: an MCP tool definition was pinned, changed, flagged, quarantined or approved. */
+ | "TOOL_EVENT";
 export declare const LOG_STATUSES: LogStatus[];
 export type PendingStatus = "PENDING" | "EXECUTING" | "APPROVED" | "REJECTED" | "FAILED" | "EXPIRED";
 export interface PendingRow {
@@ -364,6 +386,9 @@ export interface PendingRow {
     end_user_verified: number | null;
     /** "monitor" = held while its rule was in monitor mode; NULL = held while enforced. */
     policy_mode: string | null;
+    /** MCP: the server the held call is for, and the tool definition that was active when it was held. */
+    mcp_server_id: string | null;
+    tool_schema_hash: string | null;
 }
 export interface BlockedCallerRow {
     id: number;

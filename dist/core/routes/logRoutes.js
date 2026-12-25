@@ -204,7 +204,7 @@ function registerLogRoutes(router, ctx) {
             // 1. Get resolved/direct traffic from agent_logs (excluding raw arrival QUEUED logs)
             const rows = await db.all(`SELECT CAST(strftime('%s', timestamp) AS INTEGER) / ? AS bucket, status, COUNT(*) AS count
          FROM agent_logs
-         WHERE timestamp >= ? AND status != 'QUEUED'${wf.sql}
+         WHERE timestamp >= ? AND status NOT IN ('QUEUED', 'TOOL_EVENT')${wf.sql}
          GROUP BY bucket, status`, [stepSec, cutoffIso, ...wf.params]);
             // 2. Get ONLY currently pending requests bucketed by when they were queued
             const pendingBuckets = await db.all(`SELECT CAST(strftime('%s', timestamp) AS INTEGER) / ? AS bucket, COUNT(*) AS count
@@ -222,7 +222,7 @@ function registerLogRoutes(router, ctx) {
            SUM(CASE WHEN status IN ('ALLOWED', 'APPROVED', 'WOULD_BLOCK', 'WOULD_REQUIRE_APPROVAL') THEN 1 ELSE 0 END) AS allowed,
            SUM(CASE WHEN status IN ('BLOCKED', 'RATE_LIMITED', 'REJECTED', 'PENDING') THEN 1 ELSE 0 END) AS intervened
          FROM (
-           SELECT method, path, status FROM agent_logs WHERE timestamp >= ? AND status != 'QUEUED'${wf.sql}
+           SELECT method, path, status FROM agent_logs WHERE timestamp >= ? AND status NOT IN ('QUEUED', 'TOOL_EVENT')${wf.sql}
            UNION ALL
            SELECT method, path, status FROM pending_actions WHERE status = 'PENDING' AND timestamp >= ?${wf.sql}
          )
@@ -236,7 +236,7 @@ function registerLogRoutes(router, ctx) {
            SUM(CASE WHEN status IN ('ALLOWED', 'APPROVED', 'WOULD_BLOCK', 'WOULD_REQUIRE_APPROVAL') THEN 1 ELSE 0 END) AS allowed,
            SUM(CASE WHEN status IN ('BLOCKED', 'RATE_LIMITED', 'REJECTED') THEN 1 ELSE 0 END) AS intervened
          FROM agent_logs
-         WHERE timestamp >= ? AND status != 'QUEUED'${wf.sql}
+         WHERE timestamp >= ? AND status NOT IN ('QUEUED', 'TOOL_EVENT')${wf.sql}
          GROUP BY agent
          ORDER BY total DESC, intervened DESC
          LIMIT 8`, [cutoffIso, ...wf.params]);
@@ -268,9 +268,10 @@ function registerLogRoutes(router, ctx) {
                 RESPONSE_SCRUBBED: 0,
                 WOULD_BLOCK: 0,
                 WOULD_REQUIRE_APPROVAL: 0,
+                TOOL_EVENT: 0, // not a request: excluded by the queries above
             };
             for (const r of rows) {
-                if (!types_1.LOG_STATUSES.includes(r.status))
+                if (!types_1.LOG_STATUSES.includes(r.status) || r.status === "TOOL_EVENT")
                     continue;
                 totals[r.status] += r.count;
                 const bucket = buckets.get(r.bucket);

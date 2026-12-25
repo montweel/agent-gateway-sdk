@@ -58,6 +58,8 @@ export {
   GENESIS_HASH,
   inspectResponseBody,
   inspectMcpResult,
+  scanDescriptor,
+  canonicalJson,
 } from "./core";
 export type {
   Redactor,
@@ -72,6 +74,7 @@ export type {
   VerifyReport,
   Workspace,
   SimulationReport,
+  Finding,
 } from "./core";
 export { createMcpHttpProxy, startMcpStdioProxy, gateToolCall, parseSse } from "./mcpProxy";
 export type { McpHttpProxyOptions, McpStdioProxyOptions, McpStdioProxy } from "./mcpProxy";
@@ -81,6 +84,7 @@ export type {
   AuthUser,
   GatewayConfig,
   GatewaySettings,
+  McpSecurityConfig,
   PolicyCondition,
   PolicyOperator,
   PolicyTier,

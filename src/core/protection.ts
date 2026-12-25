@@ -57,7 +57,7 @@ export async function buildSummary(ctx: GatewayContext, hours: number, workspace
   );
   const shadow = await ctx.db.get<{ block: number | null; hold: number | null }>(
     `SELECT SUM(CASE WHEN shadow = 'BLOCK' THEN 1 ELSE 0 END) AS block, SUM(CASE WHEN shadow = 'APPROVAL' THEN 1 ELSE 0 END) AS hold
-     FROM agent_logs WHERE timestamp >= ? AND shadow IS NOT NULL${wf.sql}`,
+     FROM agent_logs WHERE timestamp >= ? AND shadow IS NOT NULL AND status != 'TOOL_EVENT'${wf.sql}`,
     [since, ...wf.params]
   );
   const pf = workspaceFilter(workspaceId);

@@ -15,7 +15,7 @@ function registerMetricsRoutes(router, ctx) {
                 (0, utils_1.sendProRequired)(res, "the /metrics Prometheus endpoint");
                 return;
             }
-            const byStatus = await db.all("SELECT status, COUNT(*) AS count FROM agent_logs GROUP BY status");
+            const byStatus = await db.all("SELECT status, COUNT(*) AS count FROM agent_logs WHERE status != 'TOOL_EVENT' GROUP BY status");
             const pending = await db.get("SELECT COUNT(*) AS count FROM pending_actions WHERE status = 'PENDING'");
             const lines = [
                 "# HELP agent_gateway_requests_total Requests handled by the gateway, by outcome (retained audit window).",

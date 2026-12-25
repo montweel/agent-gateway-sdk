@@ -33,8 +33,8 @@ function buildSnapshot(ctx, s) {
 }
 function createAudit(ctx) {
     async function logStrict(e) {
-        const write = ctx.db.run(`INSERT INTO agent_logs (timestamp, method, path, status, user_agent, agent_key, action_id, caller_ip, detail, amount, workspace_id, shadow, request_snapshot, end_user, end_user_verified, response_pending, policy_mode)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
+        const write = ctx.db.run(`INSERT INTO agent_logs (timestamp, method, path, status, user_agent, agent_key, action_id, caller_ip, detail, amount, workspace_id, shadow, request_snapshot, end_user, end_user_verified, response_pending, policy_mode, tool_schema_hash, approved_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
             new Date().toISOString(),
             e.method,
             (0, utils_1.truncate)(ctx.redactor.text(e.path), constants_1.MAX_LOG_PATH_LENGTH),
@@ -52,6 +52,8 @@ function createAudit(ctx) {
             verifiedFlag(e.caller),
             e.responsePending ? 1 : null,
             e.policyMode === "monitor" ? "monitor" : null,
+            e.toolSchemaHash ?? null,
+            e.approvedBy ?? null,
         ]);
         try {
             const { lastID } = await (0, utils_1.withTimeout)(write, ctx.dbTimeoutMs, "audit log write");
@@ -78,8 +80,8 @@ function createAudit(ctx) {
             // Nothing was forwarded, so no response is coming: clearing response_pending also lets the sealer go on.
             const r = await ctx.db.run("UPDATE agent_logs SET status = 'BLOCKED', detail = ?, response_pending = NULL, shadow = NULL, policy_mode = NULL WHERE id = ? AND row_hash IS NULL", [note, id]);
             if (r.changes === 0) {
-                await ctx.db.run(`INSERT INTO agent_logs (timestamp, method, path, status, user_agent, agent_key, action_id, caller_ip, detail, amount, workspace_id, end_user, end_user_verified)
-           VALUES (?, ?, ?, 'BLOCKED', ?, ?, ?, ?, ?, NULL, ?, ?, ?)`, [
+                await ctx.db.run(`INSERT INTO agent_logs (timestamp, method, path, status, user_agent, agent_key, action_id, caller_ip, detail, amount, workspace_id, end_user, end_user_verified, tool_schema_hash)
+           VALUES (?, ?, ?, 'BLOCKED', ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`, [
                     new Date().toISOString(),
                     e.method,
                     (0, utils_1.truncate)(ctx.redactor.text(e.path), constants_1.MAX_LOG_PATH_LENGTH),
@@ -91,6 +93,7 @@ function createAudit(ctx) {
                     e.workspaceId ?? constants_2.DEFAULT_WORKSPACE_ID,
                     e.caller?.endUser ?? null,
                     verifiedFlag(e.caller),
+                    e.toolSchemaHash ?? null,
                 ]);
             }
             ctx.ledger.kick();
@@ -144,8 +147,8 @@ async function queuePending(ctx, audit, q) {
     const userAgent = (0, utils_1.truncate)(r.text(q.caller.userAgent), constants_1.MAX_LOG_UA_LENGTH);
     const insert = ctx.db.run(`INSERT INTO pending_actions
        (timestamp, method, path, headers, body, status, expires_at, agent_key, encrypted_payload,
-        query_json, caller_ip, caller_ua, agent_key_id, agent_key_prefix, agent_reason, matched_policy, kind, owner, workspace_id, end_user, end_user_verified, policy_mode)
-     VALUES (?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
+        query_json, caller_ip, caller_ua, agent_key_id, agent_key_prefix, agent_reason, matched_policy, kind, owner, workspace_id, end_user, end_user_verified, policy_mode, mcp_server_id, tool_schema_hash)
+     VALUES (?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
         queuedAt,
         q.method,
         displayPath,
@@ -167,6 +170,8 @@ async function queuePending(ctx, audit, q) {
         q.caller.endUser ?? null,
         verifiedFlag(q.caller),
         q.policyMode === "monitor" ? "monitor" : null,
+        q.mcpServerId ?? null,
+        q.toolSchemaHash ?? null,
     ]);
     // If the insert outlives the timeout, or anything after it fails, the agent is told the
     // request failed, so the queued row must never be approvable: expire it when it lands.
@@ -196,6 +201,7 @@ async function queuePending(ctx, audit, q) {
             amount: q.amount ?? null,
             workspaceId: wsId,
             snapshot: q.snapshot ?? null,
+            toolSchemaHash: q.toolSchemaHash ?? null,
         });
     }
     catch (err) {

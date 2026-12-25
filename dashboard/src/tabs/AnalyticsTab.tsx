@@ -123,7 +123,7 @@ const WINDOWS: { id: WindowId; label: string }[] = [
 ]
 
 const CHART_SERIES: {
-  status: LogStatus
+  status: Exclude<LogStatus, 'TOOL_EVENT'>
   label: string
   swatch: string
   textColor: string
@@ -220,6 +220,7 @@ export function AnalyticsTab({
       RESPONSE_SCRUBBED: 0,
       WOULD_BLOCK: 0,
       WOULD_REQUIRE_APPROVAL: 0,
+      TOOL_EVENT: 0, // not a request: the server never counts it here
     }
     if (analytics?.statusTotals) {
       for (const item of analytics.statusTotals) {

@@ -1,5 +1,5 @@
 import type { AgentGateway, AgentGatewayOptions } from "./types";
-export type { AgentGateway, AgentGatewayOptions, AuthUser, GatewayConfig, GatewaySettings, PolicyCondition, PolicyOperator, PolicyTier, Rule, RuleMode, Rules, UserRole, } from "./types";
+export type { AgentGateway, AgentGatewayOptions, AuthUser, GatewayConfig, GatewaySettings, McpSecurityConfig, PolicyCondition, PolicyMode, PolicyOperator, PolicyTier, RedactionConfig, RedactionDetectors, RedactionPattern, Rule, RuleMode, Rules, UserRole, } from "./types";
 export { evaluateRule, validatePolicies } from "./policy";
 export { signWebhookBody } from "./notify";
 export { readPersistedListenPort } from "./settingsStore";
@@ -14,4 +14,9 @@ export type { VerifyReport } from "./auditLedger";
 export type { Workspace } from "./workspaces";
 export type { SimulationReport } from "./simulator";
 export { inspectResponseBody, inspectMcpResult } from "./responseGuard";
+export { scanDescriptor } from "./toolScanner";
+export type { Finding } from "./toolScanner";
+export { canonicalJson } from "./toolPins";
+export { createWireScanner } from "./wireRedactor";
+export type { WireFinding, WireScan, WireScanner } from "./wireRedactor";
 export declare function createAgentGateway(options?: AgentGatewayOptions): AgentGateway;

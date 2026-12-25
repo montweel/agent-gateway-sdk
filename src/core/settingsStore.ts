@@ -149,9 +149,14 @@ export function createSettingsStore(db: Db): SettingsStore {
     if (secretRow && /^[0-9a-f]{64}$/i.test(secretRow.value)) {
       signingSecret = secretRow.value;
     } else {
-      const secret = randomHex(32);
-      await db.run("INSERT OR REPLACE INTO system_settings (key, value) VALUES (?, ?)", [SIGNING_SECRET_KEY, secret]);
-      signingSecret = secret;
+      // Several processes may be starting on this database: the first secret stored is everybody's
+      // (approval links signed by one must open on the others). Only the unusable value is replaced.
+      await db.run(
+        `INSERT INTO system_settings (key, value) VALUES (?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE system_settings.value IS ?`,
+        [SIGNING_SECRET_KEY, randomHex(32), secretRow?.value ?? null]
+      );
+      signingSecret = (await db.get<{ value: string }>("SELECT value FROM system_settings WHERE key = ?", [SIGNING_SECRET_KEY]))?.value ?? null;
     }
   }
 

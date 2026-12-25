@@ -1,5 +1,5 @@
 import type { GatewayContext } from "./context";
-import type { LogStatus } from "./types";
+import type { LogStatus, PolicyMode } from "./types";
 import type { Workspace } from "./workspaces";
 /**
  * Audit logging and the approval queue, shared by the HTTP interceptor and the MCP tool guard.
@@ -32,10 +32,18 @@ export interface AuditEntry {
     amount?: number | null;
     /** Workspace (client) the request belongs to. Default workspace when omitted. */
     workspaceId?: number | null;
-    /** What a SHADOW_* rule would have done ("BLOCK" / "APPROVAL"). */
+    /** What a SHADOW_* rule, or any rule in monitor mode, would have done ("BLOCK" / "APPROVAL"). */
     shadow?: string | null;
+    /** "monitor" when the request was decided in monitor mode. Stored as NULL for "enforce". */
+    policyMode?: PolicyMode | null;
     /** Redacted request snapshot (see buildSnapshot) for the policy time-machine. */
     snapshot?: string | null;
+    /** MCP: SHA-256 of the tool definition that was active (see toolPins.ts). */
+    toolSchemaHash?: string | null;
+    /** What in-flight redaction found (DlpVerdict.record). Holds no values. */
+    redaction?: string | null;
+    /** Who decided (TOOL_EVENT approvals; request decisions are written by approvals.ts). */
+    approvedBy?: string | null;
     /**
      * The response will be attached later (payloadCapture.ts): the ledger holds this row unsealed
      * until it is, or until RESPONSE_CAPTURE_GRACE_MS passes.
@@ -63,7 +71,7 @@ export interface Audit {
     /** Best-effort, for refusals: the request is refused whether or not the row lands. */
     logRefusal(e: AuditEntry): Promise<void>;
 }
-export declare function createAudit(ctx: GatewayContext): Audit;
+export declare function createAudit(ctx: Pick<GatewayContext, "db" | "redactor" | "dbTimeoutMs" | "ledger">): Audit;
 export interface QueueRequest {
     kind: "http" | "mcp";
     method: string;
@@ -81,8 +89,16 @@ export interface QueueRequest {
     matched: string;
     amount?: number | null;
     workspace: Workspace;
+    /** "monitor" when the matched rule (or default deny) was only being simulated. See approvals.ts checkRelease. */
+    policyMode?: PolicyMode | null;
     /** Redacted snapshot for the QUEUED audit row (policy time-machine). */
     snapshot?: string | null;
+    /** MCP: the server and the tool definition active now; approvals.ts re-checks them at release. */
+    mcpServerId?: string | null;
+    toolSchemaHash?: string | null;
+    /** What in-flight redaction found in the request (already masked here, unless in monitor mode). */
+    redaction?: string | null;
+    redactionDetail?: string | null;
 }
 export type QueueResult = {
     ok: true;

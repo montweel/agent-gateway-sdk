@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
-import { AlertTriangle, BadgeCheck, Link2, Lock, UserCheck, UserRound } from 'lucide-react'
+import { AlertTriangle, BadgeCheck, Fingerprint, Link2, Lock, UserCheck, UserRound } from 'lucide-react'
 import { api, errorMessage } from '../lib/api'
 import type { LogDetail } from '../lib/types'
 import { JsonInspector } from './JsonInspector'
@@ -35,12 +35,21 @@ function Pill({ tone, title, children }: { tone: 'emerald' | 'amber'; title: str
   )
 }
 
+const REDACTION_TITLES = {
+  redacted: 'Sensitive data masked',
+  blocked: 'Blocked by in-flight redaction',
+  would_redact: 'Dry run: sensitive data left unmasked',
+  would_block: 'Dry run: would have been blocked',
+} as const
+
 /** The approval column: who approved / rejected this row, or what happened to the held request. */
 function approvalField(d: LogDetail): { label: string; value: ReactNode } {
   // Rows decided before attribution existed carry the decider only in user_agent ("decided_by:<actor>").
   const decider = d.approved_by ?? ((d.user_agent ?? '').startsWith('decided_by:') ? (d.user_agent ?? '').slice('decided_by:'.length) : null)
   if (d.status === 'APPROVED') return { label: 'Approved by', value: decider ?? 'Not recorded' }
   if (d.status === 'REJECTED') return { label: 'Rejected by', value: decider ?? 'Not recorded' }
+  if (d.status === 'WOULD_REQUIRE_APPROVAL') return { label: 'Approval status', value: <span className="text-slate-600">Skipped (monitor mode)</span> }
+  if (d.status === 'TOOL_EVENT') return { label: 'Reviewed by', value: decider ?? <span className="text-slate-500">Automatic check</span> }
   const a = d.approval
   if (!a) return { label: 'Approval status', value: <span className="text-slate-500">Not required</span> }
   const revoked = a.revokedBy ? ` · revoked by ${a.revokedBy}` : ''
@@ -140,7 +149,47 @@ export function LogDetailPanel({ id }: { id: number }) {
             <span className="text-amber-700">Sealing…</span>
           )}
         </Field>
+        {detail.tool_schema_hash && (
+          <Field icon={<Fingerprint className="h-3 w-3" aria-hidden="true" />} label="Tool definition" title="SHA-256 of the MCP tool definition that was active">
+            <span className="break-all font-mono text-xs">{detail.tool_schema_hash}</span>
+          </Field>
+        )}
       </dl>
+
+      {detail.status === 'TOOL_EVENT' && detail.detail && (
+        <p className="break-words rounded-md border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-800">{detail.detail}</p>
+      )}
+
+      {detail.policy_mode === 'monitor' && detail.status !== 'TOOL_EVENT' && (
+        <p className="rounded-md border border-dashed border-orange-400 bg-orange-50 px-3 py-2 text-xs text-orange-950">
+          <strong>Policy mode: monitor (dry run).</strong>{' '}
+          {detail.status === 'WOULD_BLOCK'
+            ? `This ${detail.redaction?.direction === 'inbound' ? 'response' : 'request'} was forwarded. Enforced, it would have been blocked`
+            : detail.status === 'WOULD_REQUIRE_APPROVAL'
+              ? 'This request was forwarded. Enforced, it would have waited for approval'
+              : detail.status === 'WOULD_REDACT'
+                ? 'Sensitive data went through unchanged. Enforced, it would have been masked'
+                : 'This request would have been allowed in enforce mode too'}
+          {detail.detail && detail.status.startsWith('WOULD_') ? <>: <span className="break-all font-mono">{detail.detail}</span></> : '.'}
+        </p>
+      )}
+
+      {detail.redaction && (
+        <section className="min-w-0 rounded-md border border-teal-200 bg-teal-50 px-3 py-2 text-xs text-teal-950">
+          <h4 className="font-semibold">
+            {REDACTION_TITLES[detail.redaction.action]} ({detail.redaction.direction === 'inbound' ? 'response' : 'request'})
+          </h4>
+          {detail.redaction.problem && <p className="mt-1 break-words">Not scanned: {detail.redaction.problem}</p>}
+          <ul className="mt-1 space-y-0.5">
+            {detail.redaction.findings.map((f) => (
+              <li key={`${f.detector} ${f.path}`} className="break-all">
+                {f.count} × <span className="font-semibold">{f.detector}</span> at <span className="font-mono">{f.path}</span>
+              </li>
+            ))}
+          </ul>
+          <p className="mt-1 text-teal-800">The values are never recorded.</p>
+        </section>
+      )}
 
       <div className="grid min-w-0 gap-4 lg:grid-cols-2">
         <section className="min-w-0">
@@ -180,7 +229,7 @@ export function LogDetailPanel({ id }: { id: number }) {
                   ? 'Empty body'
                   : detail.response_pending
                     ? 'Response still in flight'
-                    : detail.status === 'ALLOWED' || detail.status === 'APPROVED'
+                    : detail.status === 'ALLOWED' || detail.status === 'APPROVED' || detail.status.startsWith('WOULD_')
                       ? 'No response recorded (capture was off, or the row predates it)'
                       : 'Not forwarded, so there is no upstream response'
             }

@@ -1,7 +1,7 @@
 import type { ApprovalStatus, LogStatus } from './types'
 
 /** Badge colours (rendered by <Badge> in components/ui.tsx). */
-export type Tone = 'green' | 'red' | 'amber' | 'violet' | 'slate'
+export type Tone = 'green' | 'red' | 'amber' | 'violet' | 'slate' | 'dryRed' | 'dryAmber'
 
 export const LOG_TONES: Record<LogStatus, Tone> = {
   ALLOWED: 'green',
@@ -12,6 +12,10 @@ export const LOG_TONES: Record<LogStatus, Tone> = {
   REJECTED: 'red',
   RESPONSE_BLOCKED: 'red',
   RESPONSE_SCRUBBED: 'amber',
+  WOULD_BLOCK: 'dryRed',
+  WOULD_REQUIRE_APPROVAL: 'dryAmber',
+  WOULD_REDACT: 'dryAmber',
+  TOOL_EVENT: 'slate',
 }
 
 export const APPROVAL_TONES: Record<ApprovalStatus, Tone> = {

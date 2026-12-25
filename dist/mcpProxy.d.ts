@@ -21,6 +21,8 @@ export interface McpCaller {
     reason: string | null;
     /** Workspace slug selector, if any. */
     workspace?: string | null;
+    /** The MCP server behind this proxy: tools are pinned per server. */
+    serverId?: string | null;
 }
 export declare function isToolsCall(m: unknown): m is JsonRpcMessage & {
     method: "tools/call";
@@ -30,9 +32,13 @@ export declare function toolRefusal(id: JsonRpcId, text: string, decision: strin
 export declare function rpcError(id: JsonRpcId, code: number, message: string): JsonRpcMessage;
 /** The same tools/call with the approver's edited arguments. */
 export declare function withArguments(msg: JsonRpcMessage, override: ExecuteOverride | undefined): JsonRpcMessage;
-export type GateOutcome<T> = {
+export type GateOutcome<T> = 
+/** Send `message`: the call as it came, or with its arguments redacted. */
+{
     kind: "forward";
+    message: JsonRpcMessage;
     workspaceId: number;
+    toolSchemaHash: string | null;
 } | {
     kind: "respond";
     message: JsonRpcMessage;
@@ -40,6 +46,7 @@ export type GateOutcome<T> = {
     kind: "executed";
     value: T;
     workspaceId: number;
+    toolSchemaHash: string | null;
 };
 /**
  * Decides one tools/call. "forward" = send it on now; "respond" = answer with this message;
@@ -49,13 +56,14 @@ export type GateOutcome<T> = {
 export declare function gateToolCall<T>(guard: McpGuard, msg: JsonRpcMessage, caller: McpCaller, opts: {
     approvalWaitMs: number;
     signal?: AbortSignal;
-}, executeLater: (override: ExecuteOverride | undefined, workspaceId: number) => Promise<ExecuteOutcome<T>>): Promise<GateOutcome<T>>;
-/** Applies the outbound response guard to the reply for one tools/call (null = not that call's reply). */
+}, executeLater: (override: ExecuteOverride | undefined, workspaceId: number, toolSchemaHash: string | null) => Promise<ExecuteOutcome<T>>): Promise<GateOutcome<T>>;
+/** Applies the outbound response guard and in-flight redaction to the reply for one tools/call. */
 export declare function guardToolReply(guard: McpGuard, m: JsonRpcMessage, callId: JsonRpcId, info: {
     toolName: string;
     workspaceId: number;
     callerIp: string;
     userAgent: string;
+    toolSchemaHash?: string | null;
 }): JsonRpcMessage;
 export interface SseEvent {
     event: string | null;
@@ -72,6 +80,11 @@ export interface McpHttpProxyOptions {
     approvalWaitMs?: number;
     /** Upstream timeout per request. Default 120 s. */
     upstreamTimeoutMs?: number;
+    /**
+     * Name under which this server's tools are pinned. Default: derived from upstreamUrl, so set it to
+     * keep the pins when the URL changes.
+     */
+    serverId?: string;
     /**
      * Workspace for every call through this router, unless the request names one (x-mont-workspace
      * header, a mws_ key, or a /w/:slug mount: `app.use("/w/:slug/mcp", router)`).
@@ -91,6 +104,11 @@ export interface McpStdioProxyOptions {
     agentKey?: string | null;
     /** Workspace slug for every call (CLI --workspace). */
     workspace?: string | null;
+    /**
+     * Name under which this server's tools are pinned (CLI --server-id). Default: derived from the
+     * command and its arguments, so set it to keep the pins when those change.
+     */
+    serverId?: string;
     /** Client side of the protocol. Defaults to process.stdin / process.stdout. */
     input?: Readable;
     output?: Writable;
@@ -98,6 +116,7 @@ export interface McpStdioProxyOptions {
 export interface McpStdioProxy {
     /** Resolves with the child's exit code when the server process ends. */
     exited: Promise<number | null>;
+    /** Closes the server's stdin, and ends the server (with its child processes on Windows) if it does not exit within STOP_GRACE_MS. */
     stop(): void;
 }
 export declare function startMcpStdioProxy(gateway: AgentGateway, opts: McpStdioProxyOptions): McpStdioProxy;

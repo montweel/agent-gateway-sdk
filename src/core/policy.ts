@@ -1,4 +1,4 @@
-﻿import type { BudgetSpec, DedupeSpec, PolicyCondition, PolicyOperator, PolicyTier, Rule, RuleMode } from "./types";
+import type { BudgetSpec, DedupeSpec, PolicyCondition, PolicyOperator, PolicyTier, Rule, RuleMode } from "./types";
 import { RULE_MODES } from "./constants";
 
 /**
@@ -36,7 +36,7 @@ export const MAX_POLICY_STRING = 1000;
 const FORBIDDEN_SEGMENTS = new Set(["__proto__", "prototype", "constructor"]);
 const NUMERIC_STRING = /^-?(?:0|[1-9]\d{0,15})(?:\.\d{1,15})?$/;
 // Nested quantifiers such as (a+)+ or (a*)* are the classic catastrophic-backtracking shapes.
-const NESTED_QUANTIFIER = /\((?:[^()\\]|\\.)*[+*}](?:[^()\\]|\\.)*\)\s*[+*{]/;
+export const NESTED_QUANTIFIER = /\((?:[^()\\]|\\.)*[+*}](?:[^()\\]|\\.)*\)\s*[+*{]/;
 
 export interface PolicyInput {
   body: unknown;

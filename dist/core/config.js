@@ -1,11 +1,20 @@
 "use strict";
+var __importDefault = (this && this.__importDefault) || function (mod) {
+    return (mod && mod.__esModule) ? mod : { "default": mod };
+};
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.cleanRedactKeys = cleanRedactKeys;
+exports.parseMcpSecurity = parseMcpSecurity;
+exports.parseRedaction = parseRedaction;
 exports.createConfigStore = createConfigStore;
+const fs_1 = __importDefault(require("fs"));
 const constants_1 = require("./constants");
 const crypto_1 = require("./crypto");
 const fileCache_1 = require("./fileCache");
 const utils_1 = require("./utils");
+const policyMode_1 = require("./policyMode");
+const policy_1 = require("./policy");
+const wireRedactor_1 = require("./wireRedactor");
 const complianceTemplates_1 = require("./complianceTemplates");
 function cleanHeaderName(value, fallback) {
     if (typeof value !== "string")
@@ -45,22 +54,211 @@ function parseAuditConfig(value) {
         out.complianceFrameworks = frameworks;
     return out;
 }
+const plainObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+/**
+ * config.json "mcpSecurity" over `base`. A missing key keeps the base value; an invalid or unknown one
+ * is listed in `problems` and otherwise ignored.
+ */
+function parseMcpSecurity(value, base = constants_1.DEFAULT_CONFIG.mcpSecurity) {
+    const config = { rugPull: { ...base.rugPull }, toolPoisoning: { ...base.toolPoisoning } };
+    const problems = [];
+    const section = (parent, name, keys) => {
+        if (parent === undefined)
+            return {};
+        if (!plainObject(parent)) {
+            problems.push(`${name} must be an object`);
+            return {};
+        }
+        for (const k of Object.keys(parent))
+            if (!keys.includes(k))
+                problems.push(`${name}.${k} is not a known setting`);
+        return parent;
+    };
+    const choice = (v, name, allowed, fallback) => {
+        if (v === undefined)
+            return fallback;
+        if (allowed.includes(v))
+            return v;
+        problems.push(`${name} must be one of ${allowed.join(", ")}`);
+        return fallback;
+    };
+    const root = section(value, "mcpSecurity", ["rugPull", "toolPoisoning"]);
+    const rug = section(root.rugPull, "mcpSecurity.rugPull", ["trustOnFirstUse", "onChange"]);
+    const poison = section(root.toolPoisoning, "mcpSecurity.toolPoisoning", ["action"]);
+    if (typeof rug.trustOnFirstUse === "boolean")
+        config.rugPull.trustOnFirstUse = rug.trustOnFirstUse;
+    else if (rug.trustOnFirstUse !== undefined)
+        problems.push("mcpSecurity.rugPull.trustOnFirstUse must be true or false");
+    config.rugPull.onChange = choice(rug.onChange, "mcpSecurity.rugPull.onChange", ["quarantine", "alert", "approve"], config.rugPull.onChange);
+    config.toolPoisoning.action = choice(poison.action, "mcpSecurity.toolPoisoning.action", ["quarantine", "sanitize", "monitor"], config.toolPoisoning.action);
+    return { config, problems };
+}
+/** Why a regular expression from config.json cannot be used, or null. */
+function regexProblem(value) {
+    if (typeof value !== "string" || value.length === 0 || value.length > policy_1.MAX_REGEX_LENGTH)
+        return `must be a regular expression of 1-${policy_1.MAX_REGEX_LENGTH} characters`;
+    if (policy_1.NESTED_QUANTIFIER.test(value))
+        return "has nested quantifiers like (a+)+, which can hang the gateway";
+    try {
+        new RegExp(value);
+        return null;
+    }
+    catch {
+        return "is not a valid regular expression";
+    }
+}
+/**
+ * config.json "redaction" over `base`. A missing key keeps the base value. An invalid one is listed in
+ * `problems` and replaced by the choice that protects more: on rather than off, "redact" for an unknown
+ * action. An unusable pattern is left out while everything else keeps working.
+ */
+function parseRedaction(value, base = constants_1.DEFAULT_CONFIG.redaction) {
+    const config = {
+        enabled: base.enabled,
+        directions: { ...base.directions },
+        action: base.action,
+        detectors: { ...base.detectors },
+        customPatterns: base.customPatterns.map((p) => ({ ...p })),
+        allowlistPatterns: [...base.allowlistPatterns],
+        exemptHeaders: [...base.exemptHeaders],
+    };
+    const problems = [];
+    if (value === undefined)
+        return { config, problems };
+    if (!plainObject(value)) {
+        problems.push("redaction must be an object, so redaction is on with its default settings");
+        config.enabled = true;
+        return { config, problems };
+    }
+    const unknownKeys = (o, name, known) => {
+        for (const k of Object.keys(o))
+            if (!known.includes(k))
+                problems.push(`${name}.${k} is not a known setting`);
+    };
+    const flag = (v, name, fallback) => {
+        if (v === undefined || typeof v === "boolean")
+            return v ?? fallback;
+        problems.push(`${name} must be true or false (using true)`);
+        return true;
+    };
+    const list = (v, name, max) => {
+        if (v === undefined)
+            return null;
+        if (!Array.isArray(v)) {
+            problems.push(`${name} must be a list`);
+            return null;
+        }
+        if (v.length > max)
+            problems.push(`${name} can have at most ${max} entries`);
+        return v.slice(0, max);
+    };
+    unknownKeys(value, "redaction", Object.keys(constants_1.DEFAULT_CONFIG.redaction));
+    config.enabled = flag(value.enabled, "redaction.enabled", config.enabled);
+    if (plainObject(value.directions)) {
+        unknownKeys(value.directions, "redaction.directions", ["outbound", "inbound"]);
+        config.directions.outbound = flag(value.directions.outbound, "redaction.directions.outbound", config.directions.outbound);
+        config.directions.inbound = flag(value.directions.inbound, "redaction.directions.inbound", config.directions.inbound);
+    }
+    else if (value.directions !== undefined) {
+        problems.push("redaction.directions must be an object (using both directions)");
+        config.directions = { outbound: true, inbound: true };
+    }
+    if (value.action === "redact" || value.action === "block" || value.action === "monitor")
+        config.action = value.action;
+    else if (value.action !== undefined) {
+        problems.push("redaction.action must be one of redact, block, monitor (using redact)");
+        config.action = "redact";
+    }
+    if (plainObject(value.detectors)) {
+        const known = Object.keys(constants_1.DEFAULT_CONFIG.redaction.detectors);
+        unknownKeys(value.detectors, "redaction.detectors", known);
+        for (const d of known)
+            config.detectors[d] = flag(value.detectors[d], `redaction.detectors.${d}`, config.detectors[d]);
+    }
+    else if (value.detectors !== undefined)
+        problems.push("redaction.detectors must be an object");
+    const custom = list(value.customPatterns, "redaction.customPatterns", wireRedactor_1.MAX_CUSTOM_PATTERNS);
+    if (custom) {
+        config.customPatterns = [];
+        custom.forEach((p, i) => {
+            const where = `redaction.customPatterns[${i}]`;
+            if (!plainObject(p))
+                return void problems.push(`${where} must be an object like { name, regex, replacement }`);
+            const bad = regexProblem(p.regex);
+            if (bad)
+                return void problems.push(`${where}.regex ${bad}; this pattern is NOT active`);
+            unknownKeys(p, where, ["name", "regex", "replacement"]);
+            let name = typeof p.name === "string" ? (0, wireRedactor_1.cleanPatternName)(p.name) : "";
+            if (!name || name !== p.name.trim()) {
+                problems.push(`${where}.name must be 1-64 letters, digits, "_" or "-"`);
+                name = name || `CUSTOM_${i + 1}`;
+            }
+            const pattern = { name, regex: p.regex };
+            if (typeof p.replacement === "string" && p.replacement.length <= 256)
+                pattern.replacement = p.replacement;
+            else if (p.replacement !== undefined)
+                problems.push(`${where}.replacement must be text of at most 256 characters (using the default placeholder)`);
+            config.customPatterns.push(pattern);
+        });
+    }
+    const allow = list(value.allowlistPatterns, "redaction.allowlistPatterns", wireRedactor_1.MAX_ALLOWLIST_PATTERNS);
+    if (allow) {
+        config.allowlistPatterns = [];
+        allow.forEach((p, i) => {
+            const bad = regexProblem(p);
+            if (bad)
+                problems.push(`redaction.allowlistPatterns[${i}] ${bad}; it is not used`);
+            else
+                config.allowlistPatterns.push(p);
+        });
+    }
+    const exempt = list(value.exemptHeaders, "redaction.exemptHeaders", 100);
+    if (exempt) {
+        config.exemptHeaders = [];
+        exempt.forEach((h, i) => {
+            const name = typeof h === "string" ? h.trim().toLowerCase() : "";
+            if (constants_1.HEADER_NAME_REGEX.test(name))
+                config.exemptHeaders.push(name);
+            else
+                problems.push(`redaction.exemptHeaders[${i}] must be a header name; it is not used`);
+        });
+    }
+    return { config, problems };
+}
 const newSecret = () => (0, crypto_1.randomHex)(32);
 const validSecret = (v) => typeof v === "string" && v.length >= 32;
 function createConfigStore(configPath, options) {
+    // Redaction must not switch itself off because somebody left a comma in config.json: while the file
+    // cannot be read, the last good settings stay in force (at startup: on, with the defaults).
+    let lastRedaction;
+    const redactionFallback = () => {
+        console.error(`config.json could not be read. In-flight redaction ${lastRedaction ? "keeps its last settings" : "is ON with its default settings"} until it can.`);
+        return (lastRedaction ?? (lastRedaction = { ...constants_1.DEFAULT_CONFIG.redaction, enabled: true }));
+    };
     const cache = (0, fileCache_1.createFileCache)(configPath, (text) => {
         if (text === null)
-            return { raw: {}, parseError: false };
+            return { raw: {}, parseError: false, redaction: lastRedaction || fs_1.default.existsSync(configPath) ? redactionFallback() : constants_1.DEFAULT_CONFIG.redaction };
         try {
             const parsed = JSON.parse(text);
             if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-                return { raw: {}, parseError: true };
+                return { raw: {}, parseError: true, redaction: redactionFallback() };
             }
-            return { raw: parsed, parseError: false };
+            const mode = parsed.mode;
+            if (mode !== undefined && !(0, policyMode_1.isPolicyMode)(mode)) {
+                console.error('config.json "mode" must be "enforce" or "monitor"; it is ignored.');
+            }
+            for (const p of parseMcpSecurity(parsed.mcpSecurity).problems) {
+                console.error(`config.json: ${p}; it is ignored.`);
+            }
+            const redaction = parseRedaction(parsed.redaction);
+            for (const p of redaction.problems)
+                console.error(`[agent-gateway] CONFIG ERROR in config.json: ${p}.`);
+            lastRedaction = redaction.config;
+            return { raw: parsed, parseError: false, redaction: redaction.config };
         }
         catch (err) {
             console.error("Could not parse config.json:", err);
-            return { raw: {}, parseError: true };
+            return { raw: {}, parseError: true, redaction: redactionFallback() };
         }
     });
     // Used only if the generated secret cannot be written to disk.
@@ -70,7 +268,7 @@ function createConfigStore(configPath, options) {
         cache.invalidate();
     }
     function load() {
-        const { raw, parseError } = cache.get();
+        const { raw, parseError, redaction } = cache.get();
         const trust = Boolean(raw.ssoTrustProxyHeader);
         let secret = validSecret(raw.ssoSharedSecret) ? raw.ssoSharedSecret : "";
         if (trust && !secret) {
@@ -92,6 +290,7 @@ function createConfigStore(configPath, options) {
             }
         }
         return {
+            ...((0, policyMode_1.isPolicyMode)(raw.mode) ? { mode: raw.mode } : {}),
             targetUrl: typeof raw.targetUrl === "string" ? raw.targetUrl.trim().replace(/\/+$/, "") : "",
             rateLimitPerMinute: typeof raw.rateLimitPerMinute === "number" &&
                 Number.isInteger(raw.rateLimitPerMinute) &&
@@ -104,6 +303,8 @@ function createConfigStore(configPath, options) {
             ssoUserHeader: cleanHeaderName(raw.ssoUserHeader, constants_1.DEFAULT_CONFIG.ssoUserHeader),
             ssoRoleHeader: cleanHeaderName(raw.ssoRoleHeader, constants_1.DEFAULT_CONFIG.ssoRoleHeader),
             audit: parseAuditConfig(raw.audit),
+            mcpSecurity: parseMcpSecurity(raw.mcpSecurity).config,
+            redaction,
         };
     }
     function save(config) {
@@ -124,6 +325,11 @@ function createConfigStore(configPath, options) {
                 ...(config.audit.complianceFrameworks ? { complianceFrameworks: [...config.audit.complianceFrameworks] } : {}),
             },
         };
+        // Written only once it says something, so an existing config.json does not grow a new section.
+        if (JSON.stringify(config.mcpSecurity) !== JSON.stringify(parseMcpSecurity(raw.mcpSecurity).config))
+            merged.mcpSecurity = config.mcpSecurity;
+        if (JSON.stringify(config.redaction) !== JSON.stringify(parseRedaction(raw.redaction).config))
+            merged.redaction = config.redaction;
         if (secret)
             merged.ssoSharedSecret = secret;
         persist(merged);

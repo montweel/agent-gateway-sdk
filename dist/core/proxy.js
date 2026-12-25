@@ -69,6 +69,7 @@ async function readCapped(upstream, max = constants_1.MAX_UPSTREAM_BYTES) {
  */
 async function proxyToTarget(req, res, targetUrl, config, options = {}) {
     const url = targetUrl + (options.forwardUrl ?? req.originalUrl);
+    const mask = options.mask ?? ((s) => s);
     // Identity headers (the standard ones plus whatever this install configured for
     // SSO) and gateway credentials are removed, so the upstream never sees a value
     // a caller could have forged or a secret that was meant for the gateway.
@@ -87,7 +88,7 @@ async function proxyToTarget(req, res, targetUrl, config, options = {}) {
     // Loop guard: each hop through a gateway adds one; the interceptor rejects at MAX_HOPS.
     const hops = Number.parseInt(req.get(constants_1.HOPS_HEADER) ?? "0", 10);
     headers.set(constants_1.HOPS_HEADER, String((Number.isFinite(hops) && hops > 0 ? hops : 0) + 1));
-    const body = (0, utils_1.extractBody)(req);
+    const body = options.body ?? (0, utils_1.extractBody)(req);
     // Abort the upstream call if the agent goes away mid-request.
     const clientAbort = new AbortController();
     const onClose = () => {
@@ -105,51 +106,54 @@ async function proxyToTarget(req, res, targetUrl, config, options = {}) {
         const upstream = await fetch(url, {
             method: req.method,
             headers,
-            body: body ?? undefined,
+            body: typeof body === "string" || body === null ? (body ?? undefined) : new Uint8Array(body),
             redirect: "manual",
             signal: AbortSignal.any([AbortSignal.timeout(constants_1.UPSTREAM_TIMEOUT_MS), clientAbort.signal]),
         });
         // Read (and size-check) the whole body before committing to a status, so an
         // oversized or broken response can still become a clean 502/504.
         let payload = await readCapped(upstream);
-        let guarded = null;
+        const out = {};
+        upstream.headers.forEach((value, key) => {
+            const k = key.toLowerCase();
+            if (!SKIP_RESPONSE_HEADERS.has(k))
+                out[k] = value;
+        });
+        const withCookies = upstream.headers;
+        const cookies = withCookies.getSetCookie?.() ?? [];
+        if (cookies.length > 0)
+            out["set-cookie"] = cookies;
         if (options.inspectResponse) {
-            const verdict = await options.inspectResponse(upstream.status, upstream.headers.get("content-type"), payload);
+            const verdict = await options.inspectResponse({ status: upstream.status, headers: { ...out }, body: payload });
             if (verdict.action === "block") {
                 if (clientGone())
                     return;
-                res.setHeader("x-mont-response-guard", "blocked");
+                for (const [k, v] of Object.entries(verdict.headers ?? {}))
+                    if (v !== null)
+                        res.setHeader(k, v);
                 (0, utils_1.sendError)(res, 502, "Response Policy Violation", verdict.message, { violations: verdict.violations });
                 return;
             }
             if (verdict.action === "modified") {
                 payload = verdict.body;
-                guarded = "scrubbed";
+                for (const [k, v] of Object.entries(verdict.headers ?? {})) {
+                    if (v === null)
+                        delete out[k];
+                    else
+                        out[k] = v;
+                }
             }
         }
         if (clientGone())
             return;
         res.status(upstream.status);
-        upstream.headers.forEach((value, key) => {
-            const k = key.toLowerCase();
-            if (SKIP_RESPONSE_HEADERS.has(k))
-                return;
-            // A changed body invalidates validators computed over the original bytes.
-            if (guarded && (k === "etag" || k === "content-md5" || k === "digest"))
-                return;
-            res.setHeader(key, value);
-        });
-        if (guarded)
-            res.setHeader("x-mont-response-guard", guarded);
-        const withCookies = upstream.headers;
-        const cookies = withCookies.getSetCookie?.() ?? [];
-        if (cookies.length > 0)
-            res.setHeader("set-cookie", cookies);
+        for (const [k, v] of Object.entries(out))
+            res.setHeader(k, v);
         res.send(payload);
     }
     catch (err) {
         if (clientAbort.signal.aborted) {
-            console.error("Proxy aborted: the client disconnected mid-request:", url);
+            console.error("Proxy aborted: the client disconnected mid-request:", mask(url));
             if (!res.headersSent)
                 res.destroy();
             return;
@@ -159,14 +163,16 @@ async function proxyToTarget(req, res, targetUrl, config, options = {}) {
             return;
         }
         if (isTimeoutError(err)) {
-            console.error("Proxy timeout:", url);
+            console.error("Proxy timeout:", mask(url));
             (0, utils_1.sendError)(res, 504, "Gateway Timeout", "The target server did not respond in time.");
         }
         else if (err instanceof UpstreamTooLargeError) {
             (0, utils_1.sendError)(res, 502, "Bad Gateway", err.message);
         }
         else {
-            console.error("Proxy error:", err);
+            // Never the error object: "Failed to parse URL from ..." quotes the URL with its query.
+            const e = err;
+            console.error("Proxy error:", mask([e.message, e.cause?.code, e.cause?.message].filter(Boolean).map(String).join(": ")));
             (0, utils_1.sendError)(res, 502, "Bad Gateway", "Could not reach the target server, or it failed mid-response.");
         }
     }

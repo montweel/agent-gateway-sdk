@@ -120,6 +120,33 @@ Then open the admin console. **Gateway Setup** walks you through the rest withou
 
 ---
 
+## Performance & reliability
+
+- **About 2 ms median latency:** 1.2–1.6 ms through the HTTP proxy at 50–600 req/s, and 1.9–2.5 ms with wire DLP at 50–400 req/s. A direct call without Mont took 0.1 ms.
+- **900 req/s sustained** through one gateway with p95 ≤ 25 ms and p99 ≤ 50 ms, or 600 req/s with DLP scanning both directions.
+- **0 errors, 0 lost audit rows and 0 leaked secrets** in 212,670 load-test requests. Every hash chain verified afterwards.
+- **15 of 16 chaos scenarios passed:** crashes, corrupt rules, and locked or broken databases all fail closed. The exception is an operating-system limit: after a `SIGKILL`, an MCP server that ignores its closed stdin keeps running.
+
+| Workload | Load | Throughput | p50 | p95 | p99 |
+|---|---|---|---|---|---|
+| HTTP, enforce + audit | paced arrivals | **899 req/s** | 4.5 ms | 16.4 ms | 23.8 ms |
+| HTTP + wire DLP, both directions | paced arrivals | **598 req/s** | 7.3 ms | 21.7 ms | 31.6 ms |
+| MCP `tools/call` + tool pins + DLP | 10 connections | **1,257 req/s** | 7.2 ms | 13.1 ms | 16.9 ms |
+
+Several processes can share one `logs.db`. They write to the same file, so this buys integrity, not speed, and tail latency under a burst is much higher than in the table above:
+
+| Shared `logs.db`, burst of 25 connections per process | Combined throughput | Worst p99 | Lost or duplicate audit rows | Hash chain |
+|---|---|---|---|---|
+| 2 processes | 1,224 req/s | 297 ms | 0 | intact |
+| 4 processes | 1,030 req/s | 1,133 ms | 0 | intact |
+
+**What was measured:** these are end-to-end numbers (full proxy, wire DLP where listed, durable SQLite WAL persistence and SHA-256 hash chaining, with one Node.js JavaScript thread per gateway process) on a consumer laptop that also ran the load generator and the upstream, not an in-memory microbenchmark.
+
+**In practice:** LLM reasoning and upstream API calls take 500–5,000 ms, so about 2 ms of median gateway overhead is 0.4% or less, and one local instance comfortably serves hundreds of concurrent agents.
+
+**Reproduce it:** run `npm run benchmark` in a clone of this repo for the load test and the chaos suite (`npm run benchmark -- --full` for the longer run used here). Results vary with hardware and background load. These are from an Intel Core i5-1235U with 16 GB RAM, Windows 11 and Node 26, plugged in.
+
+---
 ## Feature & tier overview
 
 Licenses are offline Ed25519 keys and nothing phones home. Every new install gets an instant 7-day Pro trial, and a [free 90-day Pro trial key](https://montweel.com/#license-renewal) needs no credit card.
@@ -132,7 +159,9 @@ Licenses are offline Ed25519 keys and nothing phones home. Every new install get
 | Approval queue + dashboard approvals, signed approval links | ✅ | ✅ | ✅ |
 | Lockdown / Approval-only switch, business hours, alerts & daily digest | ✅ | ✅ | ✅ |
 | PII & secret scrubber, outbound response guard, CSV export | ✅ | ✅ | ✅ |
+| **In-flight redaction (DLP)**: secrets & PII masked in requests and responses, HTTP and MCP | ✅ | ✅ | ✅ |
 | Shadow (dry-run) rules & Policy Time-Machine replay | ✅ | ✅ | ✅ |
+| **Monitor mode** (dry run for the whole gateway or one rule) | ✅ | ✅ | ✅ |
 | **Hash-Chained Audit Ledger**: every row chained | ✅ | ✅ | ✅ |
 | **Compliance audit trail**: response capture, custom redaction keys, end-user & approver attribution | ✅ | ✅ | ✅ |
 | **Industry compliance templates** (Fintech, Retail, Travel, Custom) | ✅ | ✅ | ✅ |
@@ -188,6 +217,31 @@ Rule keys are `"/api/x"` (any method), `"POST /api/x"` (one method), or wildcard
 - **Duplicate protection** refuses (or holds) a second action with the same field values while the first is allowed, waiting or done. A rejected attempt doesn't block a legitimate retry.
 - **Starter policy packs** (E-commerce & Shopify, Stripe & FinTech, Internal CRUD) install in one click.
 
+#### Monitor mode (dry run)
+
+See what your rules *would* do on live traffic before you enforce them. Every rule, budget and rate limit is evaluated, but the request is forwarded and logged as `WOULD_BLOCK` or `WOULD_REQUIRE_APPROVAL`, with the rule and the reason.
+
+> **Warning:** gateway-wide monitor mode bypasses default-deny and rule blocks. Endpoints and tools you never listed are forwarded too. The startup log and a banner on every dashboard tab say so.
+
+| Set it with | Scope |
+|---|---|
+| `"policyMode": "monitor"` or `"enforce"` on a rule | that rule only; always wins |
+| `--monitor` (`start`, `mcp-http`, `mcp-stdio`) or `createAgentGateway({ mode: "monitor" })` | the gateway, until restart |
+| `MONT_MODE=monitor` | the gateway |
+| `"mode": "monitor"` in `config.json` | the gateway |
+
+The first one that is set wins, top to bottom; the default is `enforce`. To test one new rule while everything else stays enforced:
+
+```json
+"POST /api/refund": { "mode": "BLOCK", "policyMode": "monitor" }
+```
+
+- **Always enforced:** lockdown, approval-only mode, blocked callers, agent keys, workspace and license checks, malformed or oversized requests (including non-JSON bodies on payload-policy routes), the response guard, and fail-closed errors. Business hours are simulated.
+- **Approval-only mode** holds every write even in monitor mode, including writes whose rule says `BLOCK`. A human can release them.
+- **Budgets** count what enforce mode would have counted. A request that would have been stopped is forwarded but not added to the budget; its amount is reported separately (`moneyMonitored` in `GET /protection/summary`).
+- **Filters:** `GET /logs?status=WOULD_BLOCK`, `status=WOULD_REQUIRE_APPROVAL`, or `shadow=1` for every dry-run hit. `SHADOW_*` rules work as before (logged as `ALLOWED` with a shadow marker).
+- **Upgrading from 2.2 or older:** `logs.db` is migrated on first start and existing rows keep their hashes. Restart *every* gateway process that shares the data folder before using monitor mode. An older process does not know the `policy_mode` column and could seal a monitor row with a hash that fails verification; for the same reason, a ledger with monitor rows does not verify after downgrading.
+
 ### 2. Humans in the loop, from anywhere
 
 - **Approval queue with a payload inspector.** You see the redacted body and query, high-risk fields flagged (`amount`, `email`, `destination`…), the caller's key, IP and User-Agent, and the **Agent's Justification**: taken from the `x-mont-justification` header (or the older `x-agent-reason`), the MCP `params._meta["mont/justification"]`, or a `justification` / `reason` / `summary` field in the payload. Telegram and Slack show it directly above the Approve / Reject buttons.
@@ -230,7 +284,63 @@ Every JSON-RPC `tools/call` gets the same rules, payload policies (on `params.ar
   - stdio: `mcp-stdio`
   - Streamable HTTP: `mcp-http`
   - legacy HTTP+SSE for older clients: `GET /mcp/sse` + `POST /mcp/messages?sessionId=…`
+- **Tool definitions are pinned and scanned** before your agent sees them: see [Tool poisoning and rug pulls](#tool-poisoning-and-rug-pulls).
 - **Programmatic use:** `createMcpHttpProxy(gateway, { upstreamUrl })`, `startMcpStdioProxy(gateway, { command, args })`, or `gateway.mcp.check(...)`.
+
+#### Tool poisoning and rug pulls
+
+An MCP server tells your agent what its tools do, and the agent believes it. A server can hide instructions in a description ("tool poisoning"), or serve a harmless definition first and swap it later (a "rug pull"). Mont checks every tool list, on every transport and every plan, before the client sees it. The checks are local and deterministic: no LLM, no network.
+
+```json
+"mcpSecurity": {
+  "rugPull": { "trustOnFirstUse": true, "onChange": "quarantine" },
+  "toolPoisoning": { "action": "quarantine" }
+}
+```
+
+These are the defaults; an existing `config.json` needs no change. They can also be set with `POST /config`.
+
+**Pinning.** Each tool's `name`, `title`, `description`, `inputSchema`, `outputSchema` and `annotations` are hashed (SHA-256 of canonical JSON, so key order does not matter; array order does). With `trustOnFirstUse: false`, no tool is visible or callable until an admin approves it.
+
+`onChange` decides what happens when a pinned definition changes:
+
+| `onChange` | Agent sees the new definition | Calls | Which definition is pinned afterwards | You get |
+|---|---|---|---|---|
+| `quarantine` (default) | no, the tool disappears from the list | blocked | the old one, **until an admin approves** the new one | alert + audit row |
+| `alert` | yes | allowed by your rules | the old one; the tool stays `flagged` | alert + audit row |
+| `approve` | yes | allowed by your rules | **the new one, at once, with no human** | audit row only |
+
+- Use `approve` only for servers you control: it records changes, it does not stop them. A new definition that looks poisoned is never re-pinned automatically; `toolPoisoning.action` handles it.
+- A quarantine stays until someone approves, even if the server goes back to the old definition.
+- A call held for approval is refused at release if the tool's definition changed while it waited, whichever `onChange` you use.
+
+**Scanning.** Every string and property name is checked, at any depth (`$defs`, `items`, `anyOf`, `additionalProperties`, enums, defaults, examples…).
+
+- *Acted on:* invisible, bidirectional and Unicode tag characters (except where emoji, Persian or Indic text needs them); tags such as `<IMPORTANT>` or `<system>`; HTML comments with directives; "ignore previous instructions"; "do not tell the user"; references to `~/.ssh`, `.aws/credentials`, `.env`, `id_rsa` or `/etc/passwd`.
+- *Also acted on:* two different definitions under one name in the same list. All copies are quarantined together, and they cannot be approved until the server is fixed.
+- *Only flagged:* wording honest servers use too, such as "before calling this tool" or a mention of another server's tool.
+
+| `toolPoisoning.action` | Effect |
+|---|---|
+| `quarantine` (default) | the tool is hidden and its calls are blocked |
+| `sanitize` | hidden characters, tags and comments are removed from titles and descriptions. If anything suspicious is left (plain sentences, names, enum values), the tool is quarantined |
+| `monitor` | logged as `WOULD_BLOCK` and forwarded |
+
+**Reviewing.** Open **MCP Tools** in the dashboard, or use the CLI while the gateway runs:
+
+```bash
+npx agent-gateway-sdk tools list
+npx agent-gateway-sdk tools diff "<server-id>" <tool>
+npx agent-gateway-sdk tools approve "<server-id>" <tool> --hash <hash>
+```
+
+An approval names the exact hash you reviewed, so a definition that changes in between is not approved. Approving a flagged definition accepts its findings for that hash only.
+
+- **Monitor mode** (`--monitor`, `MONT_MODE`, or `policyMode` on the tool's rule) covers both features: the tool and its calls are forwarded, and the audit log says `WOULD_BLOCK`. Nothing is re-pinned, so a change seen in monitor mode is quarantined once you enforce. **Lockdown still blocks every call.**
+- **Audit.** Pins, changes, detections and approvals are `TOOL_EVENT` rows (not counted as requests). Every `tools/call` row records `tool_schema_hash`, the definition active at that moment. Both are part of the hash chain, the CSV and the evidence pack.
+- **Server identity.** Pins belong to a server, identified by its command and arguments or its URL (hashed, never stored in clear). If those change, its tools count as new; set `--server-id <name>` to keep the pins.
+- **Upgrading.** Restart *every* gateway process that shares the data folder. An older process does not know the `tool_schema_hash` column and could seal a row with a hash that fails verification.
+- **Not covered:** the server's `instructions`, prompts, resources and tool results. A scanner like this catches known patterns, not every possible wording, so keep approval rules on tools that matter.
 
 ### 4. Data protection in both directions
 
@@ -244,13 +354,75 @@ Every JSON-RPC `tools/call` gets the same rules, payload policies (on `params.ar
   - **Secrets:** they are scrubbed in-flight, or the response is withheld.
   - It works in proxy mode, middleware mode and on every MCP transport.
 
-### 5. Proof: a tamper-evident audit ledger
+#### In-flight redaction (DLP)
 
+The scrubber above cleans what Mont *stores*. In-flight redaction cleans what is *sent*: secrets and PII are masked in agent requests before your API or MCP server sees them, and in responses before the agent sees them. It runs locally, needs no extra packages, works on every license tier and is **off by default**. Turn it on in `config.json` (or `POST /config`):
+
+```json
+"redaction": {
+  "enabled": true,
+  "directions": { "outbound": true, "inbound": true },
+  "action": "redact",
+  "detectors": { "email": true, "ssn": false },
+  "customPatterns": [{ "name": "EMPLOYEE_ID", "regex": "EMP-\\d{6}", "replacement": "[EMPLOYEE]" }],
+  "allowlistPatterns": ["sk_test_.*"],
+  "exemptHeaders": ["authorization", "cookie", "set-cookie", "x-api-key", "x-auth-token"]
+}
+```
+
+`outbound` means agent to API / tool; `inbound` means the response. Leave out any key to keep its default.
+
+| `action` | What happens to a payload with a match |
+|---|---|
+| `redact` (default) | the value becomes a placeholder such as `[REDACTED:AWS_ACCESS_KEY]`, and the payload goes on |
+| `block` | the request is refused with `403`, or the response withheld with `502`. The error names the detector and the field, never the value |
+| `monitor` | nothing changes; the match is logged as `WOULD_REDACT` |
+
+Gateway-wide or per-rule [monitor mode](#monitor-mode-dry-run) makes redaction a dry run too, logged as `WOULD_REDACT` or `WOULD_BLOCK`. Lockdown still blocks everything.
+
+| Detector | Default | Finds |
+|---|---|---|
+| `openaiKey`, `anthropicKey`, `stripeKey`, `githubToken`, `slackToken`, `awsAccessKey` | on | keys and tokens in the provider's own format |
+| `jwt`, `privateKey` | on | JSON Web Tokens, PEM private keys |
+| `bearerToken`, `credentialAssignment` | on | `Bearer <token>`; `password=…`, `api_key=…` and similar in text |
+| `creditCard` | on | card numbers with a card network's prefix **and** a valid Luhn checksum |
+| `ssn` | on | US Social Security numbers written `123-45-6789` |
+| `email`, `phone` | off | email addresses, phone numbers |
+
+**What is scanned**
+
+- **HTTP requests:** JSON, form (`application/x-www-form-urlencoded`) and text bodies, the path, query values and headers. `exemptHeaders` go through unchanged because the upstream needs them; they are still masked in the audit log. `Content-Length` is recalculated.
+- **HTTP responses:** JSON, text and event streams, also when compressed with gzip, brotli or deflate, plus headers. A masked response is sent uncompressed with a new `Content-Length`, without the original `ETag`. Images, audio, video, PDF and `application/octet-stream` are passed on without scanning. In Express middleware mode, headers are held back until the body has been checked, even after `writeHead()`.
+- **MCP:** `tools/call` arguments, and results (`text` content, `structuredContent`, errors) on every transport, including batches and SSE.
+- **Held requests** are stored masked, so the masked version is what runs after approval. An approver's edits are scanned as well. In monitor mode the encrypted original is kept.
+
+**When something cannot be scanned**, Mont does not let it through, except in a dry run:
+
+- Multipart uploads, binary request bodies and unknown encodings get `415` while outbound redaction is `redact` or `block`.
+- Payloads over 10 MB, nested deeper than 100 levels, or on which a custom pattern runs for more than about 100 ms are refused or withheld. Request bodies keep the normal 1 MB limit.
+- An invalid regex or action gives `400` on `POST /config`. In a hand-edited file, the bad entry is reported on the console and skipped, everything else keeps running, and a bad action counts as `redact`.
+
+**Audit.** The row records the direction, detector, field path and number of matches, for example `{"detector":"AWS_ACCESS_KEY","path":"$.note","count":1}`. The matched value is never stored. The record is part of the hash chain, the CSV, the evidence pack and the row details in the dashboard. A match in a response adds its own row: `RESPONSE_SCRUBBED`, `RESPONSE_BLOCKED`, `WOULD_REDACT` or `WOULD_BLOCK`.
+
+**Limits to know about**
+
+- A JSON *number* that is a card number becomes a string placeholder. A tool with a strict `outputSchema`, or an API that expects a number, may reject it.
+- About 1 in 10 random 16-digit IDs that start like a card number also pass the Luhn check. Add your ID format to `allowlistPatterns`; a pattern must match the whole value.
+- JSON fields are not masked because of their name alone: `{"password": "hunter2"}` is sent as is, or login calls would break. The audit log still masks it.
+- Rewriting a JSON body can round integers above 2^53. Bodies without a match are sent byte for byte.
+- In `redact` mode a match in the URL path is masked only in the log, because a changed path would be a different endpoint. `block` refuses it.
+- Percent-encoding is undone in query strings, paths and form bodies, also when applied several times, but not inside JSON or plain text.
+- A secret split across two events of a stream is not recognised.
+- MCP `resources/read`, `prompts/get` and tool descriptions are not covered yet.
+
+**Upgrading:** `logs.db` is migrated on first start and existing rows keep their hashes. Restart *every* gateway process that shares the data folder before you turn redaction on. An older process does not know the `redaction` column and could seal a row with a hash that fails verification.
+
+### 5. Proof: a tamper-evident audit ledger
 - **Cryptographic hash chain.** Every audit row is chained with SHA-256:
   `row_hash = SHA-256(prev_hash + id, timestamp, caller, route, decision, redacted request, …, end user, approver, redacted response)`.
   - **Verify Audit Ledger** (Pro; Audit Logs page, or `GET /audit/verify`) re-hashes the chain and pinpoints any edited, deleted, inserted or truncated row.
   - Retention pruning keeps the chain verifiable.
-  - Several gateway processes can share one database safely.
+  - Several gateway processes can share one database safely. Upgrade them together: one older than v2.3 can break the chain for all of them.
   - The daily digest carries the chain head, giving you an off-box copy.
   - Ledgers sealed by older versions still verify after upgrading.
 - **Request and response capture.** Each audit row keeps the redacted request (body, query, headers). With `audit.capturePayloads` on (the default), it also keeps the redacted **upstream response**: status, content type and body, up to 64 KB. That includes the response to an approved, replayed request.
@@ -318,7 +490,7 @@ Each **workspace** has its own rules, budgets, upstream URL, emergency switch, b
 
 ## Deploy with Docker
 
-The official image is **`ghcr.io/montweel/agent-gateway`** (`linux/amd64` and `linux/arm64`). Tags: `latest`, `<major>.<minor>` (e.g. `2.2`) and the exact version (e.g. `2.2.0`).
+The official image is **`ghcr.io/montweel/agent-gateway`** (`linux/amd64` and `linux/arm64`). Tags: `latest`, `<major>.<minor>` (e.g. `2.3`) and the exact version (e.g. `2.3.0`).
 
 Copy [`docker-compose.yml`](docker-compose.yml) next to your other services, then:
 
@@ -392,6 +564,8 @@ The image is a multi-stage build on Node 22 (Debian bookworm-slim, glibc, for th
 }
 ```
 
+**In-flight redaction** (`"redaction"` in `config.json`): see [In-flight redaction (DLP)](#in-flight-redaction-dlp).
+
 **SDK options** (`createAgentGateway({...})`):
 - `port`
 - `rulesPath`, `configPath`, `dbPath`
@@ -420,8 +594,9 @@ The image is a multi-stage build on Node 22 (Debian bookworm-slim, glibc, for th
 | Command | Key options |
 |---|---|
 | `start` | `--target <url>`, `--port`, `--host`, `--admin-port`, `--admin-host`, `--data-dir` |
-| `mcp-http` | `--upstream <url>` (required), `--port` (8090), `--host`, `--path` (`/mcp`), `--wait-seconds` (300), `--workspace <slug>`, `--admin-port`, `--admin-host`, `--data-dir` |
-| `mcp-stdio` | `--wait-seconds`, `--admin-port` (skipped if busy), `--no-admin`, `--data-dir` (share it between sessions to share rules and approvals), `--workspace <slug>`, then `-- <server command>` |
+| `mcp-http` | `--upstream <url>` (required), `--port` (8090), `--host`, `--path` (`/mcp`), `--wait-seconds` (300), `--workspace <slug>`, `--server-id <name>`, `--admin-port`, `--admin-host`, `--data-dir` |
+| `mcp-stdio` | `--wait-seconds`, `--admin-port` (skipped if busy), `--no-admin`, `--data-dir` (share it between sessions to share rules and approvals), `--workspace <slug>`, `--server-id <name>`, then `-- <server command>`. Stopping it (Ctrl+C, `SIGTERM`) also ends the server. If it is killed outright (`SIGKILL`, Task Manager), the operating system gives it no chance to: a server that ignores its closed stdin then keeps running and must be ended by hand |
+| `tools` | `list`, `diff <server-id> <tool>` or `approve <server-id> <tool> --hash <hash>`, with `--data-dir` |
 | `--version`, `help` | |
 
 **Signing license keys** (needs your Ed25519 private key; never leaves your machine):
@@ -438,8 +613,9 @@ npm run keygen -- verify MONT-V2.eyJ2Ijoy...
 ```bash
 npm install && npm --prefix dashboard install
 npm run typecheck      # gateway + tools
-npm test               # 10 files, 103 tests: fail-closed chaos, v1.2, v1.3 shop kit, v2.0 enterprise, owner UX,
-                       # audit trail, compliance, secret masking, license gating, Community phone approvals
+npm test               # 14 files, 267 tests: fail-closed chaos, v1.2, v1.3 shop kit, v2.0 enterprise, owner UX,
+                       # audit trail, compliance, secret masking, license gating, Community phone approvals,
+                       # monitor mode, tool pinning, wire redaction, shared database
 npm run check:server-json   # server.json (MCP Registry) matches package.json
 npm run build:all      # dist/ + dashboard/dist/
 npm run dev            # gateway with reload; dashboard: npm --prefix dashboard run dev

@@ -1,9 +1,13 @@
 import type { Response } from "express";
 import type { GatewayContext } from "./context";
 import type { GatewayConfig } from "./types";
+import { retryBusy } from "./db";
 import { MAX_END_USER_LENGTH, MAX_RESPONSE_CAPTURE_BYTES, SSO_SECRET_HEADER } from "./constants";
 import { safeEqualStrings } from "./crypto";
 import { scrubSecrets } from "./redactor";
+
+/** The agent already has its answer, so recording it can wait far longer than a request could (but less than RESPONSE_CAPTURE_GRACE_MS). */
+const STORE_RETRY_MS = 20_000;
 
 /**
  * Compliance audit trail: who the agent acted for, and what came back.
@@ -27,11 +31,12 @@ import { scrubSecrets } from "./redactor";
 const MAX_RAW_CAPTURE_BYTES = 1024 * 1024;
 
 /** Sanitised end-user value: trimmed, control characters removed, secrets masked, capped. */
-export function cleanEndUser(raw: string | undefined): string | null {
+export function cleanEndUser(raw: string | undefined, mask: (text: string) => string = (s) => s): string | null {
   if (typeof raw !== "string") return null;
   const clean = raw.replace(/[\u0000-\u001f\u007f]/g, "").trim();
   if (!clean) return null;
-  return scrubSecrets(clean.slice(0, MAX_END_USER_LENGTH)).text;
+  // Masked before it is cut: half a secret would no longer be recognised.
+  return scrubSecrets(mask(clean)).text.slice(0, MAX_END_USER_LENGTH);
 }
 
 export interface EndUser {
@@ -41,8 +46,8 @@ export interface EndUser {
 }
 
 /** Who the agent acts for, and whether the trusted identity proxy vouched for it. */
-export function endUserOf(get: (name: string) => string | undefined, cfg: Pick<GatewayConfig, "ssoTrustProxyHeader" | "ssoSharedSecret" | "ssoUserHeader">): EndUser {
-  const endUser = cleanEndUser(get(cfg.ssoUserHeader));
+export function endUserOf(get: (name: string) => string | undefined, cfg: Pick<GatewayConfig, "ssoTrustProxyHeader" | "ssoSharedSecret" | "ssoUserHeader">, mask?: (text: string) => string): EndUser {
+  const endUser = cleanEndUser(get(cfg.ssoUserHeader), mask);
   if (endUser === null) return { endUser: null, verified: false };
   const secret = cfg.ssoSharedSecret;
   const verified = cfg.ssoTrustProxyHeader && secret.length >= 32 && safeEqualStrings(get(SSO_SECRET_HEADER) ?? "", secret);
@@ -105,7 +110,10 @@ export function formatResponse(ctx: GatewayContext, c: CapturedResponse): string
 /** Stores the response on its audit row and lets the ledger seal it. Best effort, never throws. */
 async function store(ctx: GatewayContext, logId: number, payload: string): Promise<void> {
   try {
-    const r = await ctx.db.run("UPDATE agent_logs SET response_payload = ?, response_pending = NULL WHERE id = ? AND row_hash IS NULL", [payload, logId]);
+    const r = await retryBusy(
+      () => ctx.db.run("UPDATE agent_logs SET response_payload = ?, response_pending = NULL WHERE id = ? AND row_hash IS NULL", [payload, logId]),
+      STORE_RETRY_MS
+    );
     if (r.changes === 0) console.warn(`Audit row #${logId} was sealed before its response arrived; the response was not recorded.`);
     ctx.ledger.kick();
   } catch (err) {

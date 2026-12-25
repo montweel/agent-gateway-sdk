@@ -15,10 +15,12 @@ const proxy_1 = require("./proxy");
 const rateLimit_1 = require("./rateLimit");
 const pendingQueue_1 = require("./pendingQueue");
 const operatingMode_1 = require("./operatingMode");
+const policyMode_1 = require("./policyMode");
 const guards_1 = require("./guards");
 const utils_1 = require("./utils");
 const workspaces_1 = require("./workspaces");
-const responseGuard_1 = require("./responseGuard");
+const httpRedaction_1 = require("./httpRedaction");
+const wireDlp_1 = require("./wireDlp");
 const justification_1 = require("./justification");
 const payloadCapture_1 = require("./payloadCapture");
 var justification_2 = require("./justification");
@@ -63,8 +65,13 @@ function splitCredentials(req) {
  *   5. kill-switch           (403 for blocked agent keys / IPs)
  *   6. JSON body parsing     (1 MB cap)
  *   7. rule + payload policy (default deny) -> shadow / operating mode / budgets & dedupe
- *                            -> block / queue for approval / allow
- *   8. response guard        (optional: bulk-dump and secret breaker on what comes back)
+ *                            -> block / in-flight redaction (optional) / queue for approval / allow
+ *   8. response guard, then in-flight redaction of the response (both optional)
+ *
+ * MONITOR MODE (policyMode.ts) changes the outcome of steps 3 and 7 only: what they would refuse or
+ * hold is forwarded and audited as WOULD_BLOCK / WOULD_REQUIRE_APPROVAL. Lockdown, approval-only
+ * mode, steps 1, 2, 4, 5, 6, the response guard and the contract below apply unchanged. In-flight
+ * redaction only logs what it would do.
  *
  * FAIL-CLOSED CONTRACT. A request is forwarded (next() or the upstream proxy) only after
  * every step above succeeded AND its ALLOWED audit row is durably written. Any thrown
@@ -87,130 +94,28 @@ function createInterceptor(ctx) {
         const declared = te !== undefined || (Number.isFinite(len) && len > 0);
         return declared && !req.is("application/json");
     }
-    /** Response guard verdict -> audit row + what the client gets. */
-    function responseInspector(scope, method, caller, userAgent) {
-        return async (_status, contentType, body) => {
-            const settings = ctx.settings.peek().responseGuard;
-            const verdict = (0, responseGuard_1.inspectResponseBody)(contentType, body, settings);
-            if (verdict.action === "pass")
-                return { action: "pass" };
-            const summary = (0, responseGuard_1.describeFindings)(verdict.findings);
-            if (verdict.action === "block") {
-                await audit.logRefusal({ method, path: scope.cleanPath, status: "RESPONSE_BLOCKED", caller, userAgent, detail: `response withheld: ${summary}`, workspaceId: scope.workspace.id });
-                return {
-                    action: "block",
-                    message: `Response Policy Violation: the upstream response contained ${summary}, so it was withheld.`,
-                    violations: verdict.findings,
-                };
-            }
-            await audit.logRefusal({ method, path: scope.cleanPath, status: "RESPONSE_SCRUBBED", caller, userAgent, detail: `response scrubbed: ${summary}`, workspaceId: scope.workspace.id });
-            return { action: "modified", body: verdict.body };
-        };
-    }
-    /**
-     * Middleware mode (no upstream URL): the host app writes the response. With the response guard
-     * on, its bytes are buffered (up to the upstream cap) and inspected before anything is sent.
-     * Event streams pass through untouched.
-     */
-    function guardHostResponse(res, inspect) {
-        const origWrite = res.write.bind(res);
-        const origEnd = res.end.bind(res);
-        const chunks = [];
-        let size = 0;
-        let overflow = false;
-        let passthrough = false;
-        const restore = () => {
-            res.write = origWrite;
-            res.end = origEnd;
-        };
-        const toBuffer = (chunk, encoding) => {
-            if (chunk === undefined || chunk === null || typeof chunk === "function")
-                return null;
-            if (Buffer.isBuffer(chunk))
-                return chunk;
-            if (chunk instanceof Uint8Array)
-                return Buffer.from(chunk);
-            return Buffer.from(String(chunk), typeof encoding === "string" ? encoding : "utf8");
-        };
-        const isStream = () => /event-stream/i.test(String(res.getHeader("content-type") ?? ""));
-        res.write = ((chunk, encoding, cb) => {
-            if (passthrough || (chunks.length === 0 && isStream())) {
-                passthrough = true;
-                restore();
-                return origWrite(chunk, encoding, cb);
-            }
-            const b = toBuffer(chunk, encoding);
-            if (b) {
-                size += b.length;
-                if (size > constants_1.MAX_UPSTREAM_BYTES)
-                    overflow = true;
-                else
-                    chunks.push(b);
-            }
-            const callback = typeof encoding === "function" ? encoding : cb;
-            if (typeof callback === "function")
-                process.nextTick(callback);
-            return true;
-        });
-        res.end = ((chunk, encoding, cb) => {
-            if (passthrough)
-                return origEnd(chunk, encoding, cb);
-            const b = toBuffer(chunk, encoding);
-            if (b) {
-                size += b.length;
-                if (size > constants_1.MAX_UPSTREAM_BYTES)
-                    overflow = true;
-                else
-                    chunks.push(b);
-            }
-            const callback = typeof chunk === "function" ? chunk : typeof encoding === "function" ? encoding : cb;
-            restore();
-            const finish = (status, body, extraHeaders = {}) => {
-                if (status !== null)
-                    res.statusCode = status;
-                for (const [k, v] of Object.entries(extraHeaders))
-                    res.setHeader(k, v);
-                if (!res.headersSent)
-                    res.setHeader("content-length", String(body.length));
-                origEnd(body, typeof callback === "function" ? callback : undefined);
-            };
-            if (overflow) {
-                res.removeHeader("etag");
-                res.setHeader("content-type", "application/json; charset=utf-8");
-                finish(502, Buffer.from(JSON.stringify({ error: "Response Policy Violation", message: "The response was too large for the response guard to inspect, so it was withheld." })));
-                return res;
-            }
-            const body = Buffer.concat(chunks);
-            inspect(res.statusCode, res.getHeader("content-type") ?? null, body).then((outcome) => {
-                if (outcome.action === "pass")
-                    return finish(null, body);
-                res.removeHeader("etag");
-                if (outcome.action === "modified")
-                    return finish(null, outcome.body, { "x-mont-response-guard": "scrubbed" });
-                res.setHeader("content-type", "application/json; charset=utf-8");
-                finish(502, Buffer.from(JSON.stringify({ error: "Response Policy Violation", message: outcome.message, violations: outcome.violations })), {
-                    "x-mont-response-guard": "blocked",
-                });
-            }, (err) => {
-                console.error("[agent-gateway] FAIL-CLOSED (response guard):", err);
-                res.removeHeader("etag");
-                res.setHeader("content-type", "application/json; charset=utf-8");
-                finish(502, Buffer.from(JSON.stringify({ error: "Response Policy Violation", message: "The response could not be inspected, so it was withheld." })));
-            });
-            return res;
-        });
-    }
     /** Hands the request on exactly once, and never to a client that has already gone away. */
-    async function forward(req, res, next, scope, caller) {
+    async function forward(req, res, next, scope, caller, dlp = null, raw, policyMode = null) {
         if (clientGone(req, res))
             return;
         const config = ctx.config.load();
         const upstream = scope.workspace.upstreamUrl ?? config.targetUrl;
         // Replays (caller null) answer the human approver, not the agent: not guarded.
-        const guardOn = caller !== null && ctx.settings.peek().responseGuard.enabled;
-        const inspect = guardOn ? responseInspector(scope, req.method, caller, caller?.userAgent ?? userAgentOf(req)) : undefined;
+        const inbound = dlp?.inbound ? dlp : null;
+        const guarded = caller !== null && (inbound !== null || ctx.settings.peek().responseGuard.enabled);
+        const meta = { method: req.method, path: scope.cleanPath, caller, userAgent: caller?.userAgent ?? userAgentOf(req), workspaceId: scope.workspace.id, policyMode };
+        if (inbound && !inbound.monitored) {
+            // Part of a body cannot be scanned: a value could be cut in two.
+            delete req.headers.range;
+            delete req.headers["if-range"];
+        }
         if (upstream) {
-            await (0, proxy_1.proxyToTarget)(req, res, upstream, config, { forwardUrl: scope.forwardUrl, inspectResponse: inspect });
+            await (0, proxy_1.proxyToTarget)(req, res, upstream, config, {
+                forwardUrl: scope.forwardUrl,
+                inspectResponse: guarded ? (0, httpRedaction_1.createResponseInspector)(ctx, audit, meta, inbound) : undefined,
+                body: raw && raw.kind !== "none" && raw.bytes && raw.bytes.length > 0 ? raw.bytes : undefined,
+                mask: ctx.redactor.text,
+            });
             return;
         }
         // Middleware mode: the host app behind the gateway sees the path without the workspace prefix.
@@ -219,8 +124,10 @@ function createInterceptor(ctx) {
             if (scope.forwardUrl.startsWith(prefix))
                 req.url = scope.forwardUrl.slice(prefix.length) || "/";
         }
-        if (inspect)
-            guardHostResponse(res, inspect);
+        if (raw && raw.kind !== "none" && raw.bytes)
+            (0, httpRedaction_1.restoreBody)(req, raw.bytes);
+        if (guarded)
+            (0, httpRedaction_1.guardHost)(ctx, audit, res, meta, inbound);
         next();
     }
     /** Rule enforcement for a request whose body is already parsed. */
@@ -250,29 +157,54 @@ function createInterceptor(ctx) {
                 (0, utils_1.sendError)(res, 415, "Unsupported Media Type", "This endpoint is guarded by a payload policy and only accepts application/json bodies.");
                 return;
             }
+            // Read before the budget lock is taken, so a slow upload cannot hold up other requests.
+            const dlp = ctx.dlp.forRule(entry?.rule);
+            const rawBody = dlp?.outbound && hasUnparsedBody(req) ? await (0, httpRedaction_1.readRawBody)(req, dlp.monitored) : { kind: "none" };
             const raw = entry ? (0, policy_1.evaluateRule)(rule, { body: req.body, query: req.query, headers: req.headers }) : { mode: "BLOCK", matched: "default-deny" };
             // Shadow ("dry run") rules are enforced as ALLOW; what they would have done is recorded.
             const { decision: ruleDecision, shadow } = (0, policy_1.splitShadow)(raw);
             // Shop-wide / client-wide modes (lockdown, approval-only, business hours) on top of the rule...
-            const moded = (0, operatingMode_1.applyOperatingMode)(ctx, ruleDecision, req.method, "http", workspace);
+            const monitored = ctx.policyMode.forRule(entry?.rule) === "monitor";
+            const moded = scope.overLimit
+                ? { mode: "BLOCK", matched: `rate-limit: ${scope.overLimit}` } // monitor mode only: stopped before the rules, as in enforce mode
+                : (0, operatingMode_1.applyOperatingMode)(ctx, ruleDecision, req.method, "http", workspace);
             // ...then cross-request guards (spending budget, duplicate protection), per workspace.
-            const guard = await ctx.guards.evaluate(entry ? (0, workspaces_1.scopedRuleKey)(wsId, entry.key) : null, entry?.rule ?? null, moded, req.body, callerId);
+            const guard = await ctx.guards.evaluate(entry ? (0, workspaces_1.scopedRuleKey)(wsId, entry.key) : null, entry?.rule ?? null, moded, req.body, callerId, monitored);
             const amount = (0, guards_1.extractAmount)(req.body);
             try {
-                const decision = guard.decision;
-                const why = guard.reason ? `${decision.matched}: ${guard.reason}` : decision.matched;
-                if (decision.mode === "BLOCK") {
+                const outcome = (0, policyMode_1.applyMonitor)(monitored, guard.decision, monitored ? (0, operatingMode_1.emergencyFloor)(ctx, req.method, "http", workspace) : null);
+                const { decision, would } = outcome;
+                const reason = outcome.note ?? guard.reason;
+                const why = reason ? `${decision.matched}: ${reason}` : decision.matched;
+                if (!would && decision.mode === "BLOCK") {
                     await audit.logRefusal({ method: req.method, path: cleanPath, status: "BLOCKED", caller, userAgent: caller.userAgent, detail: why, amount, workspaceId: wsId, snapshot: snapshot() });
                     res.status(403).json({ error: "Forbidden", message: blockMessage(decision.matched, cleanPath, guard.reason), path: cleanPath });
                     return;
                 }
-                if (decision.mode === "REQUIRE_APPROVAL") {
+                // In-flight redaction: decided on the original request until here, masked from here on.
+                const sent = dlp?.outbound ? (0, httpRedaction_1.scanRequest)(ctx, dlp, req, cleanPath, scope.forwardUrl, rawBody) : null;
+                const found = sent?.verdict ?? null;
+                if (sent && found?.act === "block") {
+                    await audit.logRefusal({ method: req.method, path: cleanPath, status: "BLOCKED", caller, userAgent: caller.userAgent, detail: found.detail, amount, workspaceId: wsId, snapshot: snapshot(), redaction: found.record });
+                    if (sent.unsupported) {
+                        (0, utils_1.sendError)(res, 415, "Unsupported Media Type", "In-flight redaction is on and cannot scan this body (binary or multipart), so the request was refused.");
+                        return;
+                    }
+                    const message = found.findings.length > 0 ? `Refused: the request contains sensitive data (${(0, wireDlp_1.describeWireFindings)(found.findings)}).` : "Refused: the request could not be scanned for sensitive data.";
+                    (0, utils_1.sendError)(res, 403, "Forbidden", message, { path: ctx.redactor.text(cleanPath), findings: found.findings });
+                    return;
+                }
+                if (sent && found?.act === "redact") {
+                    sent.apply();
+                    scope.forwardUrl = sent.forwardUrl;
+                }
+                if (!would && decision.mode === "REQUIRE_APPROVAL") {
                     const queued = await (0, pendingQueue_1.queuePending)(ctx, audit, {
                         kind: "http",
                         method: req.method,
                         originalPath: scope.forwardUrl,
                         cleanPath,
-                        originalBody: (0, utils_1.extractBody)(req),
+                        originalBody: rawBody.kind === "text" ? rawBody.text : (0, utils_1.extractBody)(req),
                         query: req.query,
                         headers: req.headers,
                         caller,
@@ -281,7 +213,10 @@ function createInterceptor(ctx) {
                         matched: why,
                         amount,
                         workspace,
+                        policyMode: monitored ? "monitor" : null,
                         snapshot: snapshot(),
+                        redaction: found?.record,
+                        redactionDetail: found?.detail,
                     });
                     if (!queued.ok) {
                         if (queued.retryAfter)
@@ -310,7 +245,8 @@ function createInterceptor(ctx) {
                     return;
                 }
                 // ALLOW: the budget / duplicate record and the audit row must be durable BEFORE the
-                // request leaves the gateway.
+                // request leaves the gateway. In monitor mode commit() records what enforce mode would have
+                // (nothing for a would-be block; see guards.ts).
                 await guard.commit(null);
                 guard.release(); // recorded: the next request on this rule may be checked now
                 const shadowNote = shadow ? `shadow: would have ${shadow === "BLOCK" ? "blocked" : "held for approval"} (${ruleDecision.matched})` : null;
@@ -318,27 +254,37 @@ function createInterceptor(ctx) {
                 const logId = await audit.logStrict({
                     method: req.method,
                     path: cleanPath,
-                    status: "ALLOWED",
+                    status: would?.status ?? found?.status ?? "ALLOWED",
                     caller,
                     userAgent: caller.userAgent,
-                    detail: shadowNote ?? (decision.matched === "rule" ? null : decision.matched),
+                    // "default-deny" stays bare: the unknown-endpoint filters match it exactly.
+                    detail: would
+                        ? entry ? `${why} [rule ${entry.key}]` : why
+                        : [shadowNote ?? (decision.matched === "rule" ? null : decision.matched), found?.detail].filter(Boolean).join("; ") || null,
+                    redaction: found?.record,
                     amount,
                     workspaceId: wsId,
-                    shadow,
+                    shadow: would?.shadow ?? (found?.status === "WOULD_BLOCK" ? "BLOCK" : shadow),
+                    policyMode: monitored ? "monitor" : null,
                     snapshot: snapshot(),
                     responsePending: captureOn,
                 });
                 // Installed before forward(), so it sees the final bytes (after the response guard, if any).
                 if (captureOn)
                     (0, payloadCapture_1.captureResponse)(ctx, res, logId);
-                await forward(req, res, next, scope, caller);
+                await forward(req, res, next, scope, caller, dlp, rawBody, monitored ? "monitor" : null);
             }
             finally {
                 guard.release();
             }
         }
         catch (err) {
-            (0, utils_1.failClosed)(res, "rule enforcement", err);
+            // Too large or broken bodies: the client's error, like the same thing in a JSON body.
+            const status = err?.status;
+            if (typeof status === "number" && status >= 400 && status < 500)
+                (0, utils_1.sendCaughtError)(res, err);
+            else
+                (0, utils_1.failClosed)(res, "rule enforcement", err);
         }
     }
     const parseJson = express_1.default.json({ limit: constants_1.JSON_BODY_LIMIT });
@@ -355,6 +301,9 @@ function createInterceptor(ctx) {
                 const isReplay = Boolean(replayHeader && (0, crypto_1.safeEqualStrings)(replayHeader, ctx.replaySecret));
                 let caller = null;
                 let scope = null;
+                // Monitor mode, over the limit: the 429 to send if one of the enforced checks below refuses
+                // the caller anyway, so a blocked or unauthenticated flood is still throttled.
+                let throttle = null;
                 if (!isReplay) {
                     const config = ctx.config.load();
                     const rawIp = req.ip ?? req.socket.remoteAddress ?? "unknown";
@@ -370,7 +319,7 @@ function createInterceptor(ctx) {
                     const resolved = (0, workspaces_1.resolveWorkspace)(ctx.workspaces, { pathSlug: pathWs?.slug ?? null, headerSlug: req.get(constants_1.WORKSPACE_HEADER) ?? null, key: creds.workspaceKey });
                     const forwardUrl = pathWs ? pathWs.rest : req.originalUrl;
                     const cleanPath = (0, utils_1.normalizePath)(forwardUrl.split("?")[0]);
-                    const endUser = (0, payloadCapture_1.endUserOf)((name) => req.get(name), config);
+                    const endUser = (0, payloadCapture_1.endUserOf)((name) => req.get(name), config, ctx.dlp.identity);
                     const anonymous = {
                         ip: (0, rateLimit_1.bucketIp)(rawIp),
                         userAgent,
@@ -406,7 +355,7 @@ function createInterceptor(ctx) {
                     const rate = customLimit
                         ? ctx.limiters.checkRateLimit(rawIp, customLimit, (0, workspaces_1.scopedRuleKey)(workspace.id, matched.key))
                         : ctx.limiters.checkRateLimit(rawIp, config.rateLimitPerMinute);
-                    if (rate.limited) {
+                    const sendLimited = () => {
                         // One log row per client per window, not one per rejected request.
                         if (rate.firstLimited) {
                             void audit
@@ -427,7 +376,16 @@ function createInterceptor(ctx) {
                             message: `Rate limit of ${effectiveLimit} requests per minute exceeded.`,
                             retryAfterSeconds: rate.retryAfterSec,
                         });
-                        return;
+                    };
+                    if (rate.limited) {
+                        // While the emergency switch is on, limits are enforced as usual: they protect the queue.
+                        const monitored = ctx.policyMode.forRule(matched?.rule) === "monitor" && !(0, operatingMode_1.emergencyFloor)(ctx, req.method, "http", workspace);
+                        if (!monitored) {
+                            sendLimited();
+                            return;
+                        }
+                        throttle = sendLimited;
+                        scope.overLimit = `over ${effectiveLimit} requests per minute`;
                     }
                     caller = { ...anonymous };
                     // 4. Agent API key. Optional unless requireAgentApiKey is on; a workspace's own mws_ key
@@ -441,6 +399,8 @@ function createInterceptor(ctx) {
                             caller.agentKeyPrefix = rawKey.slice(0, constants_1.AGENT_KEY_PREFIX.length + 4);
                         }
                         else if (config.requireAgentApiKey && !resolved.authenticatedByKey) {
+                            if (throttle)
+                                return throttle();
                             await audit.logRefusal({ method: req.method, path: cleanPath, status: "BLOCKED", caller, userAgent, detail: "missing or invalid agent key", workspaceId: workspace.id });
                             res.setHeader("WWW-Authenticate", 'Bearer realm="agent-gateway"');
                             (0, utils_1.sendError)(res, 401, "Unauthorized", "A valid agent API key is required. Send it as x-agent-key or Authorization: Bearer agk_...");
@@ -453,6 +413,8 @@ function createInterceptor(ctx) {
                     // 5. Kill-switch: callers blocked via "Revoke & Block Caller".
                     const blocked = ctx.blocklist.match({ ip: rawIp, agentKeyId: caller.agentKeyId });
                     if (blocked) {
+                        if (throttle)
+                            return throttle();
                         await audit.logRefusal({
                             method: req.method,
                             path: cleanPath,

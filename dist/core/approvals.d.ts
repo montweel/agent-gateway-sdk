@@ -14,7 +14,12 @@ import type { GatewayContext } from "./context";
  * before releasing a request. The edit is merged into the ORIGINAL request (payloadPatch.ts),
  * re-checked against the rule, recorded (redacted original + redacted modified) in the audit log,
  * and forwarded with a freshly computed Content-Length.
+ *
+ * In-flight redaction runs once more at release: an approver can type a secret into an edit, and a
+ * request may have been held before redaction was switched on.
  */
+/** Characters of a reply that are masked to make its 500-character preview. */
+export declare const PREVIEW_INPUT_CHARS: number;
 export type Decision = "APPROVE" | "REJECT" | "RETRY";
 export interface ServiceResult {
     status: number;
@@ -41,7 +46,7 @@ export interface ApprovalService {
 /**
  * Who decided, as recorded in agent_logs.approved_by and shown to auditors. `actor` is the raw
  * decider id used everywhere else (decided_by, API responses): the dashboard account, "sso:<user>",
- * "telegram:@user", "slack:<user>", "mobile-link" (signed link) or "auto:caller-blocked-by:<actor>".
+ * "cli:<os user>", "telegram:@user", "slack:<user>", "mobile-link" (signed link) or "auto:caller-blocked-by:<actor>".
  */
 export declare function approverLabel(actor: string): string;
 /** 403 for an Edit & Approve attempt without Pro / Agency / Trial. The pending approval is left untouched. */

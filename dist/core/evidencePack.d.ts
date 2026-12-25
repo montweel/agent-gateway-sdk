@@ -27,6 +27,12 @@ export interface EvidenceLog {
     detail: string | null;
     amount: number | null;
     shadow: string | null;
+    /** "monitor" = decided in monitor mode (dry run): a WOULD_* status was forwarded, not stopped. */
+    policyMode: "enforce" | "monitor";
+    /** MCP: SHA-256 of the tool definition that was active when the call was decided. */
+    toolSchemaHash: string | null;
+    /** In-flight redaction: direction, detector names, JSON paths and counts. Never a value. */
+    redaction: unknown;
     request: unknown;
     response: unknown;
     approverEdit: {
@@ -55,6 +61,8 @@ interface Counts {
 export interface EvidenceSummary extends Counts {
     /** Audit rows in scope, including human decision rows (APPROVED / REJECTED). */
     auditRows: number;
+    /** Counted in `allowed`: forwarded in monitor mode although a rule would have blocked or held them. */
+    forwardedInMonitorMode: number;
     byStatus: Record<string, number>;
     perAgent: Array<{
         agent: string;

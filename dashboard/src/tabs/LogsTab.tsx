@@ -16,12 +16,14 @@ import { AuditorPackModal } from '../components/AuditorPackModal'
 import { ProBadge } from '../components/LicenseCard'
 
 /**
- * Calls that matched no rule and were refused by default deny. The gateway writes exactly
+ * Calls that matched no rule and were refused by default deny (or, in monitor mode, forwarded). The gateway writes exactly
  * these details (interceptor.ts for HTTP, toolGuard.ts for MCP tool calls); the /logs
  * `unknown=1` filter matches the same rows.
  */
 const UNKNOWN_DETAILS = new Set(['default-deny', 'mcp default-deny'])
-const isUnknownEndpoint = (log: LogRow): boolean => log.status === 'BLOCKED' && UNKNOWN_DETAILS.has(log.detail ?? '')
+const REDACTION_LABELS = { redacted: 'redacted', blocked: 'sensitive data blocked', would_redact: 'would redact', would_block: 'would block data' } as const
+
+const isUnknownEndpoint = (log: LogRow): boolean => (log.status === 'BLOCKED' || log.status === 'WOULD_BLOCK') && UNKNOWN_DETAILS.has(log.detail ?? '')
 
 /** Filters another tab can open the Audit Logs with (e.g. a row in Analytics). */
 export interface LogsFilter {
@@ -330,6 +332,10 @@ export function LogsTab({
               <option value="REJECTED">REJECTED</option>
               <option value="RESPONSE_BLOCKED">RESPONSE BLOCKED</option>
               <option value="RESPONSE_SCRUBBED">RESPONSE SCRUBBED</option>
+              <option value="WOULD_BLOCK">WOULD BLOCK (monitor)</option>
+              <option value="WOULD_REQUIRE_APPROVAL">WOULD REQUIRE APPROVAL (monitor)</option>
+              <option value="WOULD_REDACT">WOULD REDACT (monitor)</option>
+              <option value="TOOL_EVENT">TOOL EVENT (MCP definitions)</option>
             </select>
           </label>
 
@@ -425,7 +431,7 @@ export function LogsTab({
             </span>
             <label className="inline-flex items-center gap-1.5">
               <input type="checkbox" checked={shadowOnly} onChange={(e) => setShadowOnly(e.target.checked)} className="h-3.5 w-3.5 rounded border-slate-300" />
-              Only shadow-mode hits (would have been blocked / held)
+              Only dry-run hits: monitor mode and shadow rules (would have been blocked / held)
             </label>
             <label className="inline-flex items-center gap-1.5">
               <input type="checkbox" checked={unknownOnly} onChange={(e) => setUnknownOnly(e.target.checked)} className="h-3.5 w-3.5 rounded border-slate-300" />
@@ -496,7 +502,7 @@ export function LogsTab({
                 </tr>
               ) : (
                 logs.map((log) => {
-                  const unregistered = !rulesLoading && !hasRule(rules, log.method, log.path)
+                  const unregistered = log.status !== 'TOOL_EVENT' && !rulesLoading && !hasRule(rules, log.method, log.path)
                   const isAdding = adding.has(ruleKey(log.method, log.path))
                   const suggested = suggestedMode(log.method)
                   const unknown = isUnknownEndpoint(log)
@@ -540,7 +546,23 @@ export function LogsTab({
                           {log.workspace_slug && log.workspace_slug !== 'default' && (
                             <span className="rounded-md bg-indigo-50 px-1.5 py-0.5 text-xs font-medium text-indigo-700">{log.workspace_slug}</span>
                           )}
-                          {log.shadow && (
+                          {log.policy_mode === 'monitor' && (
+                            <span
+                              className="rounded-md bg-orange-100 px-1.5 py-0.5 text-xs font-semibold text-orange-900"
+                              title="Decided in monitor mode (dry run): the request was forwarded whatever the rules said"
+                            >
+                              monitor
+                            </span>
+                          )}
+                          {log.redaction && (
+                            <span
+                              className="rounded-md bg-teal-100 px-1.5 py-0.5 text-xs font-semibold text-teal-900"
+                              title={log.redaction.findings.map((f) => `${f.count} × ${f.detector} at ${f.path}`).join('\n') || log.redaction.problem}
+                            >
+                              {REDACTION_LABELS[log.redaction.action]} · {log.redaction.direction}
+                            </span>
+                          )}
+                          {log.shadow && !log.status.startsWith('WOULD_') && (
                             <span
                               className="rounded-md bg-slate-800 px-1.5 py-0.5 text-xs font-semibold text-white"
                               title="A SHADOW rule let this through; enforced, it would have done this"
@@ -599,7 +621,7 @@ export function LogsTab({
                         </div>
                       </td>
                       <td className="px-4 py-3.5">
-                        {unknown ? (
+                        {unknown && log.status === 'BLOCKED' ? (
                           <span
                             title="No rule matched this endpoint, so the gateway blocked it (default deny). The agent was told 403 Forbidden."
                             className="inline-flex items-center gap-1.5 rounded-full border border-dashed border-orange-400 bg-orange-50 px-2.5 py-0.5 text-xs font-semibold text-orange-800"
@@ -608,7 +630,7 @@ export function LogsTab({
                             UNKNOWN ENDPOINT
                           </span>
                         ) : (
-                          <Badge tone={LOG_TONES[log.status] ?? 'slate'}>{log.status.replace(/_/g, ' ')}</Badge>
+                          <Badge tone={LOG_TONES[log.status] ?? 'slate'}>{log.status === 'WOULD_REQUIRE_APPROVAL' ? 'WOULD HOLD' : log.status.replace(/_/g, ' ')}</Badge>
                         )}
                       </td>
                       <td className="whitespace-nowrap px-4 py-3.5">

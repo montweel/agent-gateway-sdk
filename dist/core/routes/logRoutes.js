@@ -3,10 +3,14 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.UNKNOWN_AGENT_LABEL = void 0;
 exports.logFilterSql = logFilterSql;
 exports.registerLogRoutes = registerLogRoutes;
+const types_1 = require("../types");
 const utils_1 = require("../utils");
 const protection_1 = require("../protection");
 const scope_1 = require("./scope");
 const approvals_1 = require("../approvals");
+const wireDlp_1 = require("../wireDlp");
+/** Rows whose request went through. A finding in a response is a second row for the same request. */
+const WENT_THROUGH_SQL = `status IN ('ALLOWED', 'APPROVED', 'WOULD_BLOCK', 'WOULD_REQUIRE_APPROVAL', 'WOULD_REDACT') AND NOT inbound`;
 // window -> total span and bucket size (both in ms)
 const WINDOWS = {
     "1h": { spanMs: 60 * 60000, stepMs: 5 * 60000 },
@@ -14,7 +18,6 @@ const WINDOWS = {
     "24h": { spanMs: 24 * 60 * 60000, stepMs: 60 * 60000 },
     "1w": { spanMs: 7 * 24 * 60 * 60000, stepMs: 24 * 60 * 60000 },
 };
-const LOG_STATUSES = ["ALLOWED", "BLOCKED", "QUEUED", "RATE_LIMITED", "APPROVED", "REJECTED", "RESPONSE_BLOCKED", "RESPONSE_SCRUBBED"];
 /** How the analytics "top agents" table labels a row with no user agent; the user_agent filter accepts it too. */
 exports.UNKNOWN_AGENT_LABEL = "Unknown Agent";
 const AGENT_LABEL_SQL = `COALESCE(NULLIF(TRIM(user_agent), ''), '${exports.UNKNOWN_AGENT_LABEL}')`;
@@ -27,8 +30,9 @@ const AGENT_LABEL_SQL = `COALESCE(NULLIF(TRIM(user_agent), ''), '${exports.UNKNO
  *   action_id               the approval / request id (#736 in Telegram and Pending Approvals)
  *   user_agent              exact, as labelled in analytics (UNKNOWN_AGENT_LABEL = none recorded)
  *   from, to                ISO timestamps
- *   shadow=1                only shadow-mode hits
- *   unknown=1               only calls that matched no rule (default deny)
+ *   shadow=1                only requests forwarded although a rule would have stopped them
+ *                           (SHADOW_* rules and monitor mode)
+ *   unknown=1               only calls that matched no rule (default deny; forwarded in monitor mode)
  */
 function logFilterSql(query) {
     const { status, method, search, path, action_id, user_agent, from, to, shadow, unknown } = query;
@@ -37,10 +41,10 @@ function logFilterSql(query) {
     const text = (v) => (typeof v === "string" && v.trim() !== "" ? v.trim() : null);
     if (shadow === "1" || shadow === "true")
         sql += " AND shadow IS NOT NULL";
-    // Unknown endpoints: calls that matched no rule and were refused by default deny
+    // Unknown endpoints: calls that matched no rule and were refused by default deny (or would have been, in monitor mode)
     // (see interceptor.ts and toolGuard.ts, which write exactly these details).
     if (unknown === "1" || unknown === "true")
-        sql += " AND status = 'BLOCKED' AND detail IN ('default-deny', 'mcp default-deny')";
+        sql += " AND status IN ('BLOCKED', 'WOULD_BLOCK') AND detail IN ('default-deny', 'mcp default-deny')";
     if (text(status)) {
         sql += " AND status = ?";
         params.push(text(status).toUpperCase());
@@ -105,6 +109,7 @@ function registerLogRoutes(router, ctx) {
                 r.has_response = row.response_payload !== null;
                 r.end_user_verified = row.end_user_verified === 1;
                 r.sealed = row.row_hash !== null;
+                r.redaction = typeof row.redaction === "string" ? JSON.parse(row.redaction) : null;
                 r.workspace_slug = ctx.workspaces.get(row.workspace_id ?? 1)?.slug ?? null;
                 delete r.request_snapshot;
                 delete r.response_payload;
@@ -163,6 +168,7 @@ function registerLogRoutes(router, ctx) {
                         ...(snapshot.bodyUnknown ? { bodyUnknown: true } : {}),
                     }
                     : null;
+            out.redaction = parse(row.redaction);
             out.response = parse(row.response_payload);
             delete out.response_payload;
             // The outcome of a held request, so its QUEUED row can say who approved / rejected it
@@ -203,8 +209,10 @@ function registerLogRoutes(router, ctx) {
             // 1. Get resolved/direct traffic from agent_logs (excluding raw arrival QUEUED logs)
             const rows = await db.all(`SELECT CAST(strftime('%s', timestamp) AS INTEGER) / ? AS bucket, status, COUNT(*) AS count
          FROM agent_logs
-         WHERE timestamp >= ? AND status != 'QUEUED'${wf.sql}
+         WHERE timestamp >= ? AND status NOT IN ('QUEUED', 'TOOL_EVENT')${wf.sql}
          GROUP BY bucket, status`, [stepSec, cutoffIso, ...wf.params]);
+            // Dry-run findings in responses: rows, but not requests.
+            const findings = await db.get(`SELECT COUNT(*) AS n FROM agent_logs WHERE timestamp >= ? AND status IN ('WOULD_BLOCK', 'WOULD_REDACT') AND ${wireDlp_1.INBOUND_FINDING_SQL}${wf.sql}`, [cutoffIso, ...wf.params]);
             // 2. Get ONLY currently pending requests bucketed by when they were queued
             const pendingBuckets = await db.all(`SELECT CAST(strftime('%s', timestamp) AS INTEGER) / ? AS bucket, COUNT(*) AS count
          FROM pending_actions
@@ -218,12 +226,12 @@ function registerLogRoutes(router, ctx) {
            method,
            path,
            COUNT(*) AS total,
-           SUM(CASE WHEN status IN ('ALLOWED', 'APPROVED') THEN 1 ELSE 0 END) AS allowed,
+           SUM(CASE WHEN ${WENT_THROUGH_SQL} THEN 1 ELSE 0 END) AS allowed,
            SUM(CASE WHEN status IN ('BLOCKED', 'RATE_LIMITED', 'REJECTED', 'PENDING') THEN 1 ELSE 0 END) AS intervened
          FROM (
-           SELECT method, path, status FROM agent_logs WHERE timestamp >= ? AND status != 'QUEUED'${wf.sql}
+           SELECT method, path, status, ${wireDlp_1.INBOUND_FINDING_SQL} AS inbound FROM agent_logs WHERE timestamp >= ? AND status NOT IN ('QUEUED', 'TOOL_EVENT')${wf.sql}
            UNION ALL
-           SELECT method, path, status FROM pending_actions WHERE status = 'PENDING' AND timestamp >= ?${wf.sql}
+           SELECT method, path, status, 0 AS inbound FROM pending_actions WHERE status = 'PENDING' AND timestamp >= ?${wf.sql}
          )
          GROUP BY method, path
          ORDER BY total DESC, intervened DESC
@@ -232,10 +240,10 @@ function registerLogRoutes(router, ctx) {
             const topAgents = await db.all(`SELECT
            ${AGENT_LABEL_SQL} AS agent,
            COUNT(*) AS total,
-           SUM(CASE WHEN status IN ('ALLOWED', 'APPROVED') THEN 1 ELSE 0 END) AS allowed,
+           SUM(CASE WHEN ${WENT_THROUGH_SQL.replace("inbound", wireDlp_1.INBOUND_FINDING_SQL)} THEN 1 ELSE 0 END) AS allowed,
            SUM(CASE WHEN status IN ('BLOCKED', 'RATE_LIMITED', 'REJECTED') THEN 1 ELSE 0 END) AS intervened
          FROM agent_logs
-         WHERE timestamp >= ? AND status != 'QUEUED'${wf.sql}
+         WHERE timestamp >= ? AND status NOT IN ('QUEUED', 'TOOL_EVENT')${wf.sql}
          GROUP BY agent
          ORDER BY total DESC, intervened DESC
          LIMIT 8`, [cutoffIso, ...wf.params]);
@@ -251,6 +259,9 @@ function registerLogRoutes(router, ctx) {
                     REJECTED: 0,
                     RESPONSE_BLOCKED: 0,
                     RESPONSE_SCRUBBED: 0,
+                    WOULD_BLOCK: 0,
+                    WOULD_REQUIRE_APPROVAL: 0,
+                    WOULD_REDACT: 0,
                     total: 0,
                 });
             }
@@ -263,9 +274,13 @@ function registerLogRoutes(router, ctx) {
                 REJECTED: 0,
                 RESPONSE_BLOCKED: 0,
                 RESPONSE_SCRUBBED: 0,
+                WOULD_BLOCK: 0,
+                WOULD_REQUIRE_APPROVAL: 0,
+                WOULD_REDACT: 0,
+                TOOL_EVENT: 0, // not a request: excluded by the queries above
             };
             for (const r of rows) {
-                if (!LOG_STATUSES.includes(r.status))
+                if (!types_1.LOG_STATUSES.includes(r.status) || r.status === "TOOL_EVENT")
                     continue;
                 totals[r.status] += r.count;
                 const bucket = buckets.get(r.bucket);
@@ -284,7 +299,8 @@ function registerLogRoutes(router, ctx) {
             res.json({
                 window: WINDOWS[windowParam] ? windowParam : "24h",
                 ...(proRequired ? { proRequired: true, requestedWindow: requested } : {}),
-                statusTotals: LOG_STATUSES.map((status) => ({ status, count: totals[status] })).filter((t) => t.count > 0 || (t.status === "QUEUED" && actualPendingCount > 0)),
+                statusTotals: types_1.LOG_STATUSES.map((status) => ({ status, count: totals[status] })).filter((t) => t.count > 0 || (t.status === "QUEUED" && actualPendingCount > 0)),
+                monitoredResponses: findings?.n ?? 0,
                 hourly: Array.from(buckets.values()),
                 topEndpoints,
                 topAgents,

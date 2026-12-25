@@ -1,3 +1,4 @@
+import { INBOUND_FINDING_SQL } from "./wireDlp";
 import type { GatewayContext } from "./context";
 import { workspaceFilter } from "./protection";
 
@@ -5,10 +6,12 @@ import { workspaceFilter } from "./protection";
  * Zero-LLM "money saved" digest: one SQLite aggregation over the last 24 hours of agent_logs,
  * turned into a plain-English sentence by a fixed template. Nothing leaves the machine.
  *
- *   total requests   every request an agent sent (ALLOWED, BLOCKED, QUEUED, RATE_LIMITED rows;
+ *   total requests   every request an agent sent (ALLOWED, BLOCKED, QUEUED, RATE_LIMITED, WOULD_* rows;
  *                    a human's later APPROVED / REJECTED decision is not a second request)
  *   risky calls      BLOCKED by a rule / policy / budget / kill-switch, RATE_LIMITED, or
  *                    REJECTED by a human
+ *   monitored        forwarded in monitor mode although a rule would have stopped them (WOULD_*):
+ *                    requests, but never risky calls "blocked" or money "prevented"
  *   money prevented  the amount / price of those risky calls: the amount recorded with the row,
  *                    else body.amount / body.price from its redacted request snapshot
  */
@@ -25,6 +28,8 @@ export interface AuditDigest {
   blocked: number;
   rateLimited: number;
   rejected: number;
+  /** Forwarded in monitor mode although a rule would have blocked or held them. */
+  monitored?: number;
   /** blocked + rateLimited + rejected */
   riskyCalls: number;
   /** Sum of the amount / price of every risky call that carried one. */
@@ -50,6 +55,7 @@ export async function buildDigest(ctx: GatewayContext, workspaceId: number | nul
     blocked: number | null;
     rate_limited: number | null;
     rejected: number | null;
+    monitored: number | null;
     money: number | null;
     with_amount: number | null;
   }>(
@@ -60,7 +66,7 @@ export async function buildDigest(ctx: GatewayContext, workspaceId: number | nul
               CASE WHEN request_snapshot IS NOT NULL AND json_valid(request_snapshot) THEN json_extract(request_snapshot, '$.body.amount') END AS snap_amount,
               CASE WHEN request_snapshot IS NOT NULL AND json_valid(request_snapshot) THEN json_extract(request_snapshot, '$.body.price') END AS snap_price
        FROM agent_logs
-       WHERE timestamp >= ?${wf.sql}
+       WHERE timestamp >= ? AND NOT (status IN ('WOULD_BLOCK', 'WOULD_REDACT') AND ${INBOUND_FINDING_SQL})${wf.sql}
      ),
      v AS (
        SELECT status,
@@ -74,7 +80,8 @@ export async function buildDigest(ctx: GatewayContext, workspaceId: number | nul
        FROM w
      )
      SELECT
-       SUM(CASE WHEN status IN ('ALLOWED', 'BLOCKED', 'QUEUED', 'RATE_LIMITED') AND NOT is_decision THEN 1 ELSE 0 END) AS total,
+       SUM(CASE WHEN status IN ('ALLOWED', 'BLOCKED', 'QUEUED', 'RATE_LIMITED', 'WOULD_BLOCK', 'WOULD_REQUIRE_APPROVAL', 'WOULD_REDACT') AND NOT is_decision THEN 1 ELSE 0 END) AS total,
+       SUM(CASE WHEN status IN ('WOULD_BLOCK', 'WOULD_REQUIRE_APPROVAL') THEN 1 ELSE 0 END) AS monitored,
        SUM(CASE WHEN status = 'BLOCKED' AND NOT is_decision THEN 1 ELSE 0 END) AS blocked,
        SUM(CASE WHEN status = 'RATE_LIMITED' THEN 1 ELSE 0 END) AS rate_limited,
        SUM(CASE WHEN status = 'REJECTED' THEN 1 ELSE 0 END) AS rejected,
@@ -103,6 +110,7 @@ export async function buildDigest(ctx: GatewayContext, workspaceId: number | nul
     blocked,
     rateLimited,
     rejected,
+    monitored: row?.monitored ?? 0,
     riskyCalls: blocked + rateLimited + rejected,
     moneyPrevented,
     riskyCallsWithAmount: row?.with_amount ?? 0,
@@ -136,6 +144,9 @@ export function digestSentence(d: Omit<AuditDigest, "summary">): string {
           ? " (none of them carried a dollar amount)."
           : ".";
     parts.push(sentence);
+  }
+  if (d.monitored) {
+    parts.push(`Monitor mode (dry run) let ${plural(d.monitored, "action", "actions")} through that your rules would have stopped.`);
   }
   parts.push(
     d.pendingApprovals === 0

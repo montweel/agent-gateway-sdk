@@ -18,26 +18,28 @@ const utils_1 = require("./utils");
  *   4. a top-level string field in the payload: justification, reason, summary
  *      (also _justification / mont_justification, for agents that namespace it)
  *
- * The text is cleaned of control characters and capped; it is redacted before storage like
- * everything else (pendingQueue.ts).
+ * The text is cleaned of control characters. pendingQueue.ts redacts it like everything else it stores,
+ * and caps it at MAX_AGENT_REASON_LENGTH after that: cut first, half a secret would slip through. So the
+ * readers it uses keep UNCUT characters.
  */
+const UNCUT = 8 * constants_1.MAX_AGENT_REASON_LENGTH;
 /** Payload fields searched for a justification, in priority order. */
 exports.JUSTIFICATION_FIELDS = ["justification", "_justification", "mont_justification", "reason", "summary"];
 /** Cleans free-text an agent sent as its justification. */
-function cleanAgentReason(raw) {
+function cleanAgentReason(raw, max = constants_1.MAX_AGENT_REASON_LENGTH) {
     if (typeof raw !== "string" || !raw)
         return null;
     // eslint-disable-next-line no-control-regex
     const clean = raw.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s{2,}/g, " ").trim();
-    return clean ? (0, utils_1.truncate)(clean, constants_1.MAX_AGENT_REASON_LENGTH) : null;
+    return clean ? (0, utils_1.truncate)(clean, max) : null;
 }
 /** First non-empty justification-like string field at the top level of a payload. */
-function justificationFromPayload(body) {
+function justificationFromPayload(body, max = constants_1.MAX_AGENT_REASON_LENGTH) {
     if (typeof body !== "object" || body === null || Array.isArray(body))
         return null;
     const b = body;
     for (const key of exports.JUSTIFICATION_FIELDS) {
-        const found = cleanAgentReason(b[key]);
+        const found = cleanAgentReason(b[key], max);
         if (found)
             return found;
     }
@@ -48,7 +50,7 @@ function justificationFromBodyText(text) {
     if (!text)
         return null;
     try {
-        return justificationFromPayload(JSON.parse(text));
+        return justificationFromPayload(JSON.parse(text), UNCUT);
     }
     catch {
         return null;
@@ -56,9 +58,9 @@ function justificationFromBodyText(text) {
 }
 /** Header-provided justification (x-mont-justification beats x-agent-reason). */
 function justificationFromHeaders(get) {
-    return cleanAgentReason(get(constants_1.JUSTIFICATION_HEADER)) ?? cleanAgentReason(get(constants_1.AGENT_REASON_HEADER));
+    return cleanAgentReason(get(constants_1.JUSTIFICATION_HEADER), UNCUT) ?? cleanAgentReason(get(constants_1.AGENT_REASON_HEADER), UNCUT);
 }
 /** MCP tools/call params._meta justification. */
 function justificationFromMcpMeta(meta) {
-    return cleanAgentReason(meta["mont/justification"]) ?? cleanAgentReason(meta["mont/reason"]);
+    return cleanAgentReason(meta["mont/justification"], UNCUT) ?? cleanAgentReason(meta["mont/reason"], UNCUT);
 }

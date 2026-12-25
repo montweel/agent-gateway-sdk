@@ -13,6 +13,13 @@ import type { PolicyDecision } from "./policy";
  * Both are persistent (SQLite guard_ledger, survive restarts) and race-free inside a process:
  * check-and-record for a rule runs under a per-rule lock, so a burst of 50 concurrent requests
  * cannot all see "budget left" before any of them is recorded. Every failure fails closed.
+ *
+ * Monitor mode (dry run) writes EXACTLY the ledger rows enforce mode would write for the same
+ * traffic: callers commit the undoctored decision. So `spend` is the total of requests that fit the
+ * budget, and stays a faithful simulation: a request that would have been blocked or held is
+ * forwarded but not added (in enforce mode it would not have run, or only once a human approved it).
+ * That extra, real spend is not lost: it is the amount on the WOULD_* audit rows, reported as
+ * moneyMonitored (protection.ts). Switching to enforce therefore starts from the simulated total.
  */
 /** Best-effort money value of a request body, used for audit rows and "money protected" totals. */
 export declare function extractAmount(body: unknown): number | null;
@@ -39,8 +46,11 @@ export interface BudgetUsage {
     remaining: number;
 }
 export interface Guards {
-    /** `ruleKey` is the workspace-scoped key (scopedRuleKey), so clients never share a budget or ledger. */
-    evaluate(ruleKey: string | null, rule: Rule | null, decision: PolicyDecision, body: unknown, callerId: string): Promise<GuardSession>;
+    /**
+     * `ruleKey` is the workspace-scoped key (scopedRuleKey), so clients never share a budget or ledger.
+     * `dryRun` (monitor mode) only changes the wording of the budget alert.
+     */
+    evaluate(ruleKey: string | null, rule: Rule | null, decision: PolicyDecision, body: unknown, callerId: string, dryRun?: boolean): Promise<GuardSession>;
     /** Spend from a human-approved request counts toward the budget too. */
     recordApproved(ruleKey: string, rule: Rule, body: unknown, actionId: number, callerId: string): Promise<void>;
     /** Budgets of one workspace, or of every workspace when omitted. */

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
-import { FileText, Hand, OctagonX, ShieldCheck, X } from 'lucide-react'
+import { FileText, FlaskConical, Hand, OctagonX, ShieldCheck, X } from 'lucide-react'
 import { api, errorMessage } from '../lib/api'
 import type { AuditDigest, EmergencyMode, ProtectionSummary } from '../lib/types'
 import { formatTime, READ_ONLY_HINT } from '../lib/utils'
@@ -40,6 +40,52 @@ const MODES: { mode: EmergencyMode; label: string; hint: string; active: string;
     icon: <OctagonX className="h-4 w-4" aria-hidden="true" />,
   },
 ]
+
+const MODE_SOURCE = { option: 'the --monitor flag', env: 'MONT_MODE', config: 'config.json', default: 'the default' }
+
+/** Impossible-to-miss notice while rules are only simulated. Shown on every tab, to every role. */
+function MonitorBanner({ policyMode, emergency }: { policyMode: NonNullable<ProtectionSummary['policyMode']>; emergency: EmergencyMode }) {
+  const global = policyMode.mode === 'monitor'
+  if (!global && policyMode.monitoredRules === 0) return null
+  if (!global) {
+    return (
+      <div role="status" className="border-b border-orange-300 bg-orange-50 text-xs text-orange-950">
+        <div className="mx-auto flex max-w-5xl items-center gap-2 px-10 py-2">
+          <FlaskConical className="h-4 w-4 shrink-0 text-orange-700" aria-hidden="true" />
+          <span>
+            <strong>MONITOR MODE (DRY RUN)</strong> on {policyMode.monitoredRules} rule{policyMode.monitoredRules === 1 ? '' : 's'}: blocks and
+            approvals there are bypassed and only logged. All other rules are enforced.
+          </span>
+        </div>
+      </div>
+    )
+  }
+  return (
+    <div role="alert" className="border-b-2 border-orange-700 bg-orange-600 text-sm text-white">
+      <div className="mx-auto flex max-w-5xl items-start gap-3 px-10 py-3">
+        <FlaskConical className="mt-0.5 h-5 w-5 shrink-0" aria-hidden="true" />
+        <div>
+          <p className="font-bold tracking-wide">MONITOR MODE (DRY RUN)</p>
+          <p className="mt-0.5">
+            {emergency === 'lockdown' ? (
+              <>Lockdown is on and enforced, so every agent request is refused. When it ends, default-deny and rule blocks are bypassed again.</>
+            ) : (
+              <>
+                <strong>Default-deny and rule blocks are bypassed.</strong> Unlisted endpoints and tools, BLOCK rules, approvals, budgets and rate
+                limits are only logged as “would block” / “would require approval”, and the request is forwarded.
+              </>
+            )}
+          </p>
+          <p className="mt-0.5 text-xs text-orange-50">
+            Still enforced: lockdown, approval-only mode, blocked callers and agent keys.
+            {policyMode.enforcedRules > 0 && ` ${policyMode.enforcedRules} ${policyMode.enforcedRules === 1 ? 'rule opts out and stays' : 'rules opt out and stay'} enforced.`} Set by{' '}
+            {MODE_SOURCE[policyMode.source]}.
+          </p>
+        </div>
+      </div>
+    </div>
+  )
+}
 
 /**
  * Always-visible strip: the emergency switch plus the last 24 hours at a glance
@@ -136,7 +182,12 @@ export function EmergencyBar({
   const tone =
     current === 'lockdown' ? 'border-red-300 bg-red-50' : current === 'approval_only' ? 'border-amber-300 bg-amber-50' : 'border-slate-200 bg-white'
 
+  const monitored = (summary?.counts.WOULD_BLOCK ?? 0) + (summary?.counts.WOULD_REQUIRE_APPROVAL ?? 0)
+  const shadowHits = summary?.shadow ? summary.shadow.wouldBlock + summary.shadow.wouldHold - monitored : 0
+
   return (
+    <>
+    {summary?.policyMode && <MonitorBanner policyMode={summary.policyMode} emergency={current} />}
     <div className={`border-b ${tone}`}>
       <div className="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-3 px-10 py-3">
         <div className="flex items-center gap-2">
@@ -178,14 +229,20 @@ export function EmergencyBar({
               <strong className="text-slate-900">{summary.counts.BLOCKED + summary.counts.RATE_LIMITED}</strong> refused
             </span>
             <span>
-              <strong className="text-slate-900">{summary.counts.ALLOWED + summary.counts.APPROVED}</strong> allowed
+              <strong className="text-slate-900">{summary.counts.ALLOWED + summary.counts.APPROVED + monitored + (summary.counts.WOULD_REDACT ?? 0) - (summary.monitoredResponses ?? 0)}</strong> allowed
             </span>
             <span className={summary.pending > 0 ? 'font-semibold text-amber-700' : ''}>
               <strong>{summary.pending}</strong> waiting for you
             </span>
-            {summary.shadow && summary.shadow.wouldBlock + summary.shadow.wouldHold > 0 && (
+            {monitored > 0 && (
+              <span className="font-semibold text-orange-700" title="Forwarded in monitor mode (dry run), although a rule or in-flight redaction would have stopped them">
+                <strong>{monitored}</strong> would be stopped
+                {(summary.moneyMonitored ?? 0) > 0 && ` (${money(summary.moneyMonitored ?? 0)})`}
+              </span>
+            )}
+            {shadowHits > 0 && (
               <span title="SHADOW rules: requests let through that an enforced rule would have blocked / held">
-                <strong className="text-slate-900">{summary.shadow.wouldBlock + summary.shadow.wouldHold}</strong> shadow hits
+                <strong className="text-slate-900">{shadowHits}</strong> shadow hits
               </span>
             )}
             {summary.budgets.map((b) => (
@@ -258,5 +315,6 @@ export function EmergencyBar({
       )}
       {error && <div className="mx-auto max-w-5xl px-10 pb-2 text-xs text-red-700">{error}</div>}
     </div>
+    </>
   )
 }

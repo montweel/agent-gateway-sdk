@@ -68,6 +68,35 @@ exports.DEFAULT_CONFIG = {
         capturePayloads: true,
         redactKeys: ["password", "token", "authorization", "credit_card", "ssn", "secret", "key"],
     },
+    mcpSecurity: {
+        rugPull: { trustOnFirstUse: true, onChange: "quarantine" },
+        toolPoisoning: { action: "quarantine" },
+    },
+    redaction: {
+        enabled: false,
+        directions: { outbound: true, inbound: true },
+        action: "redact",
+        detectors: {
+            openaiKey: true,
+            anthropicKey: true,
+            stripeKey: true,
+            githubToken: true,
+            awsAccessKey: true,
+            slackToken: true,
+            jwt: true,
+            privateKey: true,
+            bearerToken: true,
+            credentialAssignment: true,
+            creditCard: true,
+            ssn: true,
+            email: false,
+            phone: false,
+        },
+        customPatterns: [],
+        allowlistPatterns: [],
+        // Credentials the agent needs to reach the upstream at all.
+        exemptHeaders: ["authorization", "cookie", "set-cookie", "x-api-key", "x-auth-token"],
+    },
 };
 // ---- Compliance audit trail (payload capture + attribution) ----
 // The end user is read from the configured SSO user header (ssoUserHeader, default x-forwarded-user).

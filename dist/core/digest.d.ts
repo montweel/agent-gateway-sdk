@@ -3,10 +3,12 @@ import type { GatewayContext } from "./context";
  * Zero-LLM "money saved" digest: one SQLite aggregation over the last 24 hours of agent_logs,
  * turned into a plain-English sentence by a fixed template. Nothing leaves the machine.
  *
- *   total requests   every request an agent sent (ALLOWED, BLOCKED, QUEUED, RATE_LIMITED rows;
+ *   total requests   every request an agent sent (ALLOWED, BLOCKED, QUEUED, RATE_LIMITED, WOULD_* rows;
  *                    a human's later APPROVED / REJECTED decision is not a second request)
  *   risky calls      BLOCKED by a rule / policy / budget / kill-switch, RATE_LIMITED, or
  *                    REJECTED by a human
+ *   monitored        forwarded in monitor mode although a rule would have stopped them (WOULD_*):
+ *                    requests, but never risky calls "blocked" or money "prevented"
  *   money prevented  the amount / price of those risky calls: the amount recorded with the row,
  *                    else body.amount / body.price from its redacted request snapshot
  */
@@ -21,6 +23,8 @@ export interface AuditDigest {
     blocked: number;
     rateLimited: number;
     rejected: number;
+    /** Forwarded in monitor mode although a rule would have blocked or held them. */
+    monitored?: number;
     /** blocked + rateLimited + rejected */
     riskyCalls: number;
     /** Sum of the amount / price of every risky call that carried one. */

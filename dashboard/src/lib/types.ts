@@ -8,9 +8,26 @@ export type LogStatus =
   | 'RATE_LIMITED'
   | 'RESPONSE_BLOCKED'
   | 'RESPONSE_SCRUBBED'
+  /** Monitor mode (dry run): forwarded, although a rule would have blocked / held it. */
+  | 'WOULD_BLOCK'
+  | 'WOULD_REQUIRE_APPROVAL'
+  /** Redaction dry run: sensitive data was found and went through unchanged. */
+  | 'WOULD_REDACT'
+  /** Not a request: an MCP tool definition was pinned, changed, flagged, quarantined or approved. */
+  | 'TOOL_EVENT'
+/** In-flight redaction: what was found and where. The values themselves are never recorded. */
+export interface RedactionRecord {
+  direction: 'inbound' | 'outbound'
+  action: 'redacted' | 'blocked' | 'would_redact' | 'would_block'
+  findings: { detector: string; path: string; count: number }[]
+  /** Why the payload could not be scanned. */
+  problem?: string
+}
+/** 'monitor' = dry run: rules are evaluated and logged, but requests are forwarded. */
+export type PolicyMode = 'enforce' | 'monitor'
 export type ApprovalStatus = 'PENDING' | 'EXECUTING' | 'APPROVED' | 'REJECTED' | 'FAILED' | 'EXPIRED'
 export type Decision = 'APPROVE' | 'REJECT' | 'RETRY'
-export type Tab = 'rules' | 'approvals' | 'logs' | 'analytics' | 'team' | 'setup' | 'settings'
+export type Tab = 'rules' | 'approvals' | 'logs' | 'analytics' | 'tools' | 'team' | 'setup' | 'settings'
 export type UserRole = 'admin' | 'viewer'
 
 export interface AuthUser {
@@ -55,6 +72,8 @@ export interface Rule {
   policies?: PolicyTier[]
   budget?: BudgetSpec
   dedupe?: DedupeSpec
+  /** Unset = follow the gateway-wide mode. */
+  policyMode?: PolicyMode
 }
 
 export interface BudgetSpec {
@@ -113,12 +132,17 @@ export interface ProtectionSummary {
   windowHours: number
   since: string
   counts: Record<LogStatus, number>
+  /** WOULD_* rows about a response; the requests have rows of their own. */
+  monitoredResponses?: number
   moneyProtected: number
   moneyExecuted: number
   pending: number
   emergency: EmergencyState
   globalEmergency?: EmergencyState
   shadow?: { wouldBlock: number; wouldHold: number }
+  /** Amount of the requests forwarded only because of monitor mode. */
+  moneyMonitored?: number
+  policyMode?: { mode: PolicyMode; source: 'option' | 'env' | 'config' | 'default'; monitoredRules: number; enforcedRules: number }
   budgets: BudgetUsage[]
   topBlocked: { method: string; path: string; count: number }[]
   topCallers: { caller: string; blocked: number }[]
@@ -140,6 +164,11 @@ export interface LogRow {
   workspace_id?: number | null
   workspace_slug?: string | null
   shadow?: 'BLOCK' | 'APPROVAL' | null
+  /** 'monitor' when decided in monitor mode (dry run); null = enforced. */
+  policy_mode?: PolicyMode | null
+  /** MCP: SHA-256 of the tool definition that was active. */
+  tool_schema_hash?: string | null
+  redaction?: RedactionRecord | null
   original_payload?: string | null
   modified_payload?: string | null
   row_hash?: string | null
@@ -194,6 +223,9 @@ export interface HourlyBucket {
   REJECTED: number
   RESPONSE_BLOCKED?: number
   RESPONSE_SCRUBBED?: number
+  WOULD_BLOCK?: number
+  WOULD_REQUIRE_APPROVAL?: number
+  WOULD_REDACT?: number
   total: number
 }
 
@@ -263,6 +295,8 @@ export function isProRequired(data: unknown): data is ProRequiredResponse {
 }
 
 export interface AnalyticsResponse {
+  /** WOULD_* rows about a response; the requests have rows of their own. */
+  monitoredResponses?: number
   /** Set when the 7-day window was requested without Pro; the data is the 24h window. */
   proRequired?: boolean
   statusTotals: { status: LogStatus; count: number }[]
@@ -544,6 +578,53 @@ export interface LedgerVerifyReport {
   brokenAt: number | null
   reason: string | null
   verifiedAt: string
+}
+
+// =====================================================================
+// v2.3: MCP tool pinning (GET /tools, /tools/diff)
+// =====================================================================
+export interface ToolFinding {
+  rule: string
+  severity: 'high' | 'low'
+  path: string
+  excerpt: string
+}
+
+export interface McpTool {
+  serverId: string
+  toolName: string
+  /** toolName with hidden characters made visible: show this one. */
+  displayName: string
+  status: 'approved' | 'quarantined' | 'flagged'
+  reason: string | null
+  pinnedHash: string
+  pendingHash: string | null
+  observedHash: string
+  approvedBy: string | null
+  firstSeenAt: string
+  updatedAt: string
+  findings: ToolFinding[]
+}
+
+export interface McpToolsResponse {
+  policy: {
+    rugPull: { trustOnFirstUse: boolean; onChange: 'quarantine' | 'alert' | 'approve' }
+    toolPoisoning: { action: 'quarantine' | 'sanitize' | 'monitor' }
+  }
+  effectiveMode: PolicyMode
+  tools: McpTool[]
+}
+
+export interface ToolDiffEntry {
+  path: string
+  kind: 'added' | 'removed' | 'changed'
+  before: string | null
+  after: string | null
+}
+
+export interface McpToolDiff extends McpTool {
+  changes: ToolDiffEntry[]
+  definition: ToolDiffEntry[]
 }
 
 export type SimOutcome = 'ALLOW' | 'BLOCK' | 'REQUIRE_APPROVAL' | 'RATE_LIMITED'

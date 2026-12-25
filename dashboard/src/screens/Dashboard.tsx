@@ -14,6 +14,7 @@ import { LogsTab } from '../tabs/LogsTab'
 import type { LogsFilter } from '../tabs/LogsTab'
 import { AnalyticsTab } from '../tabs/AnalyticsTab'
 import { TeamTab } from '../tabs/TeamTab'
+import { ToolsTab } from '../tabs/ToolsTab'
 import { SettingsTab } from '../tabs/SettingsTab'
 import { SetupTab } from '../tabs/SetupTab'
 import { EmergencyBar } from '../components/EmergencyBar'
@@ -189,6 +190,7 @@ export function Dashboard({ user, onSignOut }: { user: AuthUser; onSignOut: () =
               {tab === 'analytics' && (
                 <AnalyticsTab isPro={licenseApi.isPro} onOpenLicense={openLicense} onViewLogs={openLogs} onEditRule={openRuleFor} readOnly={readOnly} />
               )}
+              {tab === 'tools' && <ToolsTab readOnly={readOnly} />}
               {tab === 'team' && !readOnly && (
                 <TeamTab currentUser={user} isPro={licenseApi.license ? licenseApi.isPro : undefined} onOpenLicense={openLicense} />
               )}

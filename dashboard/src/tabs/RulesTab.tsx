@@ -144,6 +144,18 @@ function RuleRow({
               Payload rules · {tiers.length} tier{tiers.length === 1 ? '' : 's'}
             </span>
           )}
+          {rule.policyMode && (
+            <span
+              className={`rounded-md px-2 py-0.5 text-xs font-semibold ${rule.policyMode === 'monitor' ? 'bg-orange-100 text-orange-900' : 'bg-slate-100 text-slate-700'}`}
+              title={
+                rule.policyMode === 'monitor'
+                  ? 'Monitor mode (dry run): what this rule would stop is only logged, and the request is forwarded'
+                  : 'Always enforced, even while the gateway runs in monitor mode'
+              }
+            >
+              {rule.policyMode === 'monitor' ? 'MONITOR (dry run)' : 'Always enforced'}
+            </span>
+          )}
           {rule.budget && (
             <span className="rounded-md bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-600" title={`Budget on ${rule.budget.field}`}>
               Budget

@@ -83,6 +83,7 @@ function registerWorkspaceRoutes(router, ctx) {
                 out.push({
                     workspace: view(ws),
                     counts: s.counts,
+                    monitoredResponses: s.monitoredResponses,
                     moneyProtected: s.moneyProtected,
                     moneyExecuted: s.moneyExecuted,
                     pending: s.pending,
@@ -95,7 +96,7 @@ function registerWorkspaceRoutes(router, ctx) {
                 moneyExecuted: t.moneyExecuted + w.moneyExecuted,
                 pending: t.pending + w.pending,
                 blocked: t.blocked + w.counts.BLOCKED + w.counts.RATE_LIMITED + w.counts.RESPONSE_BLOCKED,
-                allowed: t.allowed + w.counts.ALLOWED + w.counts.APPROVED,
+                allowed: t.allowed + w.counts.ALLOWED + w.counts.APPROVED + w.counts.WOULD_BLOCK + w.counts.WOULD_REQUIRE_APPROVAL + w.counts.WOULD_REDACT - w.monitoredResponses,
             }), { moneyProtected: 0, moneyExecuted: 0, pending: 0, blocked: 0, allowed: 0 });
             res.json({ windowHours: hours, globalEmergency: ctx.emergency.current(), totals, workspaces: out });
         }

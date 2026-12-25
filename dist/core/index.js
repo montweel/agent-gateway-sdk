@@ -3,7 +3,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.inspectMcpResult = exports.inspectResponseBody = exports.GENESIS_HASH = exports.computeRowHash = exports.featuresFor = exports.signLicenseV2 = exports.verifyLicenseKey = exports.applyPreset = exports.POLICY_PRESETS = exports.createRedactor = exports.readPersistedListenPort = exports.signWebhookBody = exports.validatePolicies = exports.evaluateRule = void 0;
+exports.createWireScanner = exports.canonicalJson = exports.scanDescriptor = exports.inspectMcpResult = exports.inspectResponseBody = exports.GENESIS_HASH = exports.computeRowHash = exports.featuresFor = exports.signLicenseV2 = exports.verifyLicenseKey = exports.applyPreset = exports.POLICY_PRESETS = exports.createRedactor = exports.readPersistedListenPort = exports.signWebhookBody = exports.validatePolicies = exports.evaluateRule = void 0;
 exports.createAgentGateway = createAgentGateway;
 /**
  * agent-gateway-sdk: gateway core
@@ -24,6 +24,13 @@ exports.createAgentGateway = createAgentGateway;
  *   auth.ts         sessions, SSO header trust, RBAC middleware
  *   proxy.ts        forwards allowed requests to targetUrl
  *   interceptor.ts  the /api/* guard (rate limit -> key -> kill-switch -> rules/policies -> block/queue/allow)
+ *   policyMode.ts   v2.3 enforce / monitor (dry run) mode, gateway-wide and per rule
+ *   toolPins.ts     v2.3 MCP tool pinning (rug-pull detection): pins, verdicts, diffs, approval
+ *   toolScanner.ts  v2.3 static tool-poisoning scanner
+ *   wireRedactor.ts v2.3 in-flight redaction: detectors and the JSON / text / event-stream scanner
+ *   wireDlp.ts      v2.3 in-flight redaction: settings, verdicts, audit records, body decoding
+ *   httpRedaction.ts v2.3 in-flight redaction of HTTP requests and responses
+ *   hostResponse.ts holds back / watches the host app's response in middleware mode
  *   policy.ts       deterministic payload policy engine (body/query/headers tiers)
  *   approvals.ts    approval state machine, replay, revoke & block, rollback webhook
  *   approvalSigning.ts  HMAC-SHA256 one-click approval links
@@ -69,6 +76,9 @@ const adminRouter_1 = require("./adminRouter");
 const discovery_1 = require("./discovery");
 const workspaces_1 = require("./workspaces");
 const auditLedger_1 = require("./auditLedger");
+const toolPins_1 = require("./toolPins");
+const wireDlp_1 = require("./wireDlp");
+const policyMode_1 = require("./policyMode");
 var policy_1 = require("./policy");
 Object.defineProperty(exports, "evaluateRule", { enumerable: true, get: function () { return policy_1.evaluateRule; } });
 Object.defineProperty(exports, "validatePolicies", { enumerable: true, get: function () { return policy_1.validatePolicies; } });
@@ -91,6 +101,12 @@ Object.defineProperty(exports, "GENESIS_HASH", { enumerable: true, get: function
 var responseGuard_1 = require("./responseGuard");
 Object.defineProperty(exports, "inspectResponseBody", { enumerable: true, get: function () { return responseGuard_1.inspectResponseBody; } });
 Object.defineProperty(exports, "inspectMcpResult", { enumerable: true, get: function () { return responseGuard_1.inspectMcpResult; } });
+var toolScanner_1 = require("./toolScanner");
+Object.defineProperty(exports, "scanDescriptor", { enumerable: true, get: function () { return toolScanner_1.scanDescriptor; } });
+var toolPins_2 = require("./toolPins");
+Object.defineProperty(exports, "canonicalJson", { enumerable: true, get: function () { return toolPins_2.canonicalJson; } });
+var wireRedactor_1 = require("./wireRedactor");
+Object.defineProperty(exports, "createWireScanner", { enumerable: true, get: function () { return wireRedactor_1.createWireScanner; } });
 function createAgentGateway(options = {}) {
     const port = options.port ?? 3000;
     const rulesPath = options.rulesPath ?? path_1.default.resolve(process.cwd(), "rules.json");
@@ -98,6 +114,7 @@ function createAgentGateway(options = {}) {
     const dbPath = options.dbPath ?? path_1.default.resolve(process.cwd(), "logs.db");
     const db = (0, db_1.createDatabase)(dbPath);
     const config = (0, config_1.createConfigStore)(configPath, options);
+    const policyMode = (0, policyMode_1.createPolicyModeResolver)(config, options.mode, process.env.MONT_MODE);
     const rules = (0, rules_1.createRulesStore)(rulesPath);
     const limiters = (0, rateLimit_1.createLimiters)();
     const userCount = (0, userCount_1.createUserCountCache)(db);
@@ -117,7 +134,8 @@ function createAgentGateway(options = {}) {
     let redactKeysSource = "";
     let redactKeySet = new Set();
     let redactKeysCheckedAt = 0;
-    const redactor = (0, redactor_1.createRedactor)(() => settings.privacy(), () => {
+    const dlp = (0, wireDlp_1.createWireDlp)(config, policyMode);
+    const baseRedactor = (0, redactor_1.createRedactor)(() => settings.privacy(), () => {
         const now = Date.now();
         if (now - redactKeysCheckedAt < 1000)
             return redactKeySet;
@@ -130,6 +148,7 @@ function createAgentGateway(options = {}) {
         }
         return redactKeySet;
     });
+    const redactor = (0, wireDlp_1.storageRedactor)(baseRedactor, dlp.storage);
     const endpoints = {
         telegramApiBase: (options.telegramApiBase ?? "https://api.telegram.org").replace(/\/+$/, ""),
         slackApiBase: (options.slackApiBase ?? "https://slack.com/api").replace(/\/+$/, ""),
@@ -187,6 +206,15 @@ function createAgentGateway(options = {}) {
             ];
             console.log(lines.join("\n"));
         }
+        // warn, not log: this must stand out, and mcp-stdio keeps stdout for the protocol.
+        const keysWithMode = (mode) => workspaces.list().flatMap((ws) => (0, policyMode_1.rulesWithMode)(workspaces.rules(ws.id), mode).map((k) => (ws.isDefault ? k : `[${ws.slug}] ${k}`)));
+        const banner = (0, policyMode_1.monitorBanner)(policyMode.global(), keysWithMode("monitor"), keysWithMode("enforce"));
+        if (banner)
+            console.warn(banner);
+        if (cfg.redaction.enabled) {
+            const on = [cfg.redaction.directions.outbound && "outbound", cfg.redaction.directions.inbound && "inbound"].filter(Boolean).join(" + ") || "no direction";
+            console.warn(`[agent-gateway] In-flight redaction is on: ${on}, action "${cfg.redaction.action}".`);
+        }
         if (cfg.requireAgentApiKey) {
             console.log("[agent-gateway] Agent API keys are required for /api/* requests.");
         }
@@ -200,6 +228,7 @@ function createAgentGateway(options = {}) {
         dbTimeoutMs,
         db,
         config,
+        policyMode,
         rules,
         limiters,
         auth,
@@ -211,6 +240,7 @@ function createAgentGateway(options = {}) {
         blocklist,
         notifier,
         redactor,
+        dlp,
         mcpWaiters: new Map(),
         instanceId,
         emergency,
@@ -221,6 +251,7 @@ function createAgentGateway(options = {}) {
     ctx.bridges = (0, notify_2.createApprovalBridges)(ctx, endpoints);
     ctx.guards = (0, guards_1.createGuards)(ctx);
     ctx.alerts = (0, alerts_1.createAlerts)(ctx, alertIntervalMs);
+    ctx.toolPins = (0, toolPins_1.createToolPins)(ctx);
     settings.onChange(() => ctx.bridges.kick());
     emergency.onChange((state, previous) => {
         console.log(`[agent-gateway] Emergency mode: ${previous.mode} -> ${state.mode}${state.changedBy ? ` (by ${state.changedBy})` : ""}`);

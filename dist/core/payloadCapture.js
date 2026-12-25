@@ -4,9 +4,12 @@ exports.cleanEndUser = cleanEndUser;
 exports.endUserOf = endUserOf;
 exports.formatResponse = formatResponse;
 exports.captureResponse = captureResponse;
+const db_1 = require("./db");
 const constants_1 = require("./constants");
 const crypto_1 = require("./crypto");
 const redactor_1 = require("./redactor");
+/** The agent already has its answer, so recording it can wait far longer than a request could (but less than RESPONSE_CAPTURE_GRACE_MS). */
+const STORE_RETRY_MS = 20000;
 /**
  * Compliance audit trail: who the agent acted for, and what came back.
  *
@@ -27,17 +30,18 @@ const redactor_1 = require("./redactor");
 /** Raw bytes buffered for redaction. Larger bodies are not stored (only their size). */
 const MAX_RAW_CAPTURE_BYTES = 1024 * 1024;
 /** Sanitised end-user value: trimmed, control characters removed, secrets masked, capped. */
-function cleanEndUser(raw) {
+function cleanEndUser(raw, mask = (s) => s) {
     if (typeof raw !== "string")
         return null;
     const clean = raw.replace(/[\u0000-\u001f\u007f]/g, "").trim();
     if (!clean)
         return null;
-    return (0, redactor_1.scrubSecrets)(clean.slice(0, constants_1.MAX_END_USER_LENGTH)).text;
+    // Masked before it is cut: half a secret would no longer be recognised.
+    return (0, redactor_1.scrubSecrets)(mask(clean)).text.slice(0, constants_1.MAX_END_USER_LENGTH);
 }
 /** Who the agent acts for, and whether the trusted identity proxy vouched for it. */
-function endUserOf(get, cfg) {
-    const endUser = cleanEndUser(get(cfg.ssoUserHeader));
+function endUserOf(get, cfg, mask) {
+    const endUser = cleanEndUser(get(cfg.ssoUserHeader), mask);
     if (endUser === null)
         return { endUser: null, verified: false };
     const secret = cfg.ssoSharedSecret;
@@ -92,7 +96,7 @@ function formatResponse(ctx, c) {
 /** Stores the response on its audit row and lets the ledger seal it. Best effort, never throws. */
 async function store(ctx, logId, payload) {
     try {
-        const r = await ctx.db.run("UPDATE agent_logs SET response_payload = ?, response_pending = NULL WHERE id = ? AND row_hash IS NULL", [payload, logId]);
+        const r = await (0, db_1.retryBusy)(() => ctx.db.run("UPDATE agent_logs SET response_payload = ?, response_pending = NULL WHERE id = ? AND row_hash IS NULL", [payload, logId]), STORE_RETRY_MS);
         if (r.changes === 0)
             console.warn(`Audit row #${logId} was sealed before its response arrived; the response was not recorded.`);
         ctx.ledger.kick();

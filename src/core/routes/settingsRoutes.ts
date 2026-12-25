@@ -1,6 +1,7 @@
 import type { Request, Response, Router } from "express";
 import type { GatewayContext } from "../context";
-import type { AuthenticatedRequest, GatewayConfig, RuleMode, Rules } from "../types";
+import type { AuthenticatedRequest, GatewayConfig, PolicyMode, RuleMode, Rules } from "../types";
+import { isPolicyMode } from "../policyMode";
 import { HEADER_NAME_REGEX, RULE_MODES } from "../constants";
 import {
   MAX_RULE_RATE_LIMIT,
@@ -16,7 +17,7 @@ import {
 import type { BudgetSpec, DedupeSpec, PolicyTier, Rule } from "../types";
 import { validateBudget, validateDedupe, validatePolicies } from "../policy";
 import { requireWorkspace } from "./scope";
-import { cleanRedactKeys } from "../config";
+import { cleanRedactKeys, parseMcpSecurity, parseRedaction } from "../config";
 import { maskSecret } from "../secretMask";
 
 /** Adds rateLimit to a rule only when it is a real limit, so rules.json stays clean. */
@@ -34,6 +35,11 @@ function withGuards(rule: Rule, budget: BudgetSpec | undefined, dedupe: DedupeSp
   if (budget) out.budget = budget;
   if (dedupe) out.dedupe = dedupe;
   return out;
+}
+
+/** Adds policyMode only when it was set explicitly: an unset rule must keep following the gateway-wide mode. */
+function withPolicyMode(rule: Rule, policyMode: PolicyMode | undefined): Rule {
+  return policyMode ? { ...rule, policyMode } : rule;
 }
 
 function parseHeaderName(
@@ -74,6 +80,8 @@ export function registerSettingsRoutes(router: Router, ctx: GatewayContext): voi
       ...(role === "admin" ? { ssoSharedSecret: maskSecret(ssoSharedSecret) } : {}),
       ssoSharedSecretConfigured: ssoSharedSecret !== "",
       ssoProxySecretConfigured: ssoSharedSecret !== "", // older dashboards read this name
+      // What applies right now (--monitor / MONT_MODE may override the "mode" stored in config.json).
+      effectiveMode: ctx.policyMode.global().mode,
       authEnabled: true,
       role,
       userRole: role,
@@ -96,6 +104,8 @@ export function registerSettingsRoutes(router: Router, ctx: GatewayContext): voi
       ssoUserHeader?: unknown;
       ssoRoleHeader?: unknown;
       audit?: unknown;
+      mcpSecurity?: unknown;
+      redaction?: unknown;
     };
     const current: GatewayConfig = configStore.load();
     const updated: GatewayConfig = { ...current };
@@ -174,6 +184,24 @@ export function registerSettingsRoutes(router: Router, ctx: GatewayContext): voi
       updated.audit = audit;
     }
 
+    if (input.mcpSecurity !== undefined) {
+      const parsed = parseMcpSecurity(input.mcpSecurity, current.mcpSecurity); // omitted keys keep their value
+      if (parsed.problems.length) {
+        sendError(res, 400, "Bad Request", `${parsed.problems.join("; ")}.`);
+        return;
+      }
+      updated.mcpSecurity = parsed.config;
+    }
+
+    if (input.redaction !== undefined) {
+      const parsed = parseRedaction(input.redaction, current.redaction); // omitted keys keep their value
+      if (parsed.problems.length) {
+        sendError(res, 400, "Bad Request", `${parsed.problems.join("; ")}.`);
+        return;
+      }
+      updated.redaction = parsed.config;
+    }
+
     // Trusted Identity Proxy (SSO) is a Pro feature. Re-saving an unchanged SSO setup
     // (the dashboard form always sends every field) stays allowed so a lapsed license
     // never blocks ordinary settings changes.
@@ -245,16 +273,19 @@ export function registerSettingsRoutes(router: Router, ctx: GatewayContext): voi
       const existing = Object.prototype.hasOwnProperty.call(current, endpoint) ? current[endpoint] : undefined;
 
       if (typeof value === "boolean") {
-        updates[endpoint] = withGuards(
-          withPolicies(
-            withRateLimit({ mode: value ? "ALLOW" : "BLOCK", description: existing?.description ?? "" }, existing?.rateLimit),
-            existing?.policies
+        updates[endpoint] = withPolicyMode(
+          withGuards(
+            withPolicies(
+              withRateLimit({ mode: value ? "ALLOW" : "BLOCK", description: existing?.description ?? "" }, existing?.rateLimit),
+              existing?.policies
+            ),
+            existing?.budget,
+            existing?.dedupe
           ),
-          existing?.budget,
-          existing?.dedupe
+          existing?.policyMode
         );
       } else if (typeof value === "object" && value !== null && !Array.isArray(value)) {
-        const v = value as { mode?: unknown; description?: unknown; rateLimit?: unknown; policies?: unknown; budget?: unknown; dedupe?: unknown };
+        const v = value as { mode?: unknown; description?: unknown; rateLimit?: unknown; policies?: unknown; budget?: unknown; dedupe?: unknown; policyMode?: unknown };
         if (typeof v.mode !== "string" || !RULE_MODES.includes(v.mode as RuleMode)) {
           sendError(res, 400, "Bad Request", `mode for "${endpoint}" must be ALLOW, BLOCK, REQUIRE_APPROVAL, SHADOW_BLOCK or SHADOW_APPROVAL.`);
           return;
@@ -307,19 +338,28 @@ export function registerSettingsRoutes(router: Router, ctx: GatewayContext): voi
           }
           dedupe = d.value;
         }
-        updates[endpoint] = withGuards(
-          withPolicies(
-            withRateLimit(
-              {
-                mode: v.mode as RuleMode,
-                description: typeof desc === "string" ? desc : existing?.description ?? "",
-              },
-              v.rateLimit === undefined ? existing?.rateLimit : (v.rateLimit as number | null)
+        // policyMode: omitted = keep (including "not set"), null = clear, "enforce" / "monitor" = set.
+        if (v.policyMode !== undefined && v.policyMode !== null && !isPolicyMode(v.policyMode)) {
+          sendError(res, 400, "Bad Request", `policyMode for "${endpoint}" must be "enforce", "monitor" or null (follow the gateway-wide mode).`);
+          return;
+        }
+        const policyMode = v.policyMode === undefined ? existing?.policyMode : (v.policyMode ?? undefined);
+        updates[endpoint] = withPolicyMode(
+          withGuards(
+            withPolicies(
+              withRateLimit(
+                {
+                  mode: v.mode as RuleMode,
+                  description: typeof desc === "string" ? desc : existing?.description ?? "",
+                },
+                v.rateLimit === undefined ? existing?.rateLimit : (v.rateLimit as number | null)
+              ),
+              policies
             ),
-            policies
+            budget,
+            dedupe
           ),
-          budget,
-          dedupe
+          policyMode as PolicyMode | undefined
         );
       } else {
         sendError(res, 400, "Bad Request", `Value for "${endpoint}" must be true/false or { mode, description }.`);
@@ -338,6 +378,9 @@ export function registerSettingsRoutes(router: Router, ctx: GatewayContext): voi
             "Use REQUIRE_APPROVAL or BLOCK as the fallback for fail-closed behaviour."
         );
       for (const [k, r] of Object.entries(updates)) {
+        if (r.policyMode === "monitor") {
+          warnings.push(`"${k}" is in MONITOR mode (dry run): its blocks, approvals, budget and rate limit are only logged, and matching requests are forwarded.`);
+        }
         const shadowTiers = (r.policies ?? []).some((t) => t.mode === "SHADOW_BLOCK" || t.mode === "SHADOW_APPROVAL");
         if (r.mode === "SHADOW_BLOCK" || r.mode === "SHADOW_APPROVAL" || shadowTiers) {
           warnings.push(`"${k}" uses a SHADOW mode: matching requests are let through and only logged as "would have been blocked / held". Switch to BLOCK or REQUIRE_APPROVAL to enforce it.`);

@@ -32,6 +32,7 @@ const fs_1 = __importDefault(require("fs"));
 const constants_1 = require("./constants");
 const crypto_1 = require("./crypto");
 const policy_1 = require("./policy");
+const policyMode_1 = require("./policyMode");
 function sendError(res, status, error, message, extra) {
     res.status(status).json({ error, message, ...extra });
 }
@@ -271,6 +272,12 @@ function normalizeRule(value) {
         const rule = { mode, description: typeof v.description === "string" ? v.description : "" };
         if (isValidRuleRateLimit(v.rateLimit))
             rule.rateLimit = v.rateLimit;
+        // Only ever copied, never defaulted: undefined means "follow the gateway-wide mode".
+        if ((0, policyMode_1.isPolicyMode)(v.policyMode))
+            rule.policyMode = v.policyMode;
+        else if (v.policyMode !== undefined && v.policyMode !== null) {
+            console.error('A rule\'s policyMode must be "enforce" or "monitor"; it is ignored and the gateway-wide mode applies.');
+        }
         const policies = (0, policy_1.normalizePolicies)(v.policies);
         if (policies === "invalid") {
             // Fail closed: a rule whose policies cannot be trusted is enforced as BLOCK.

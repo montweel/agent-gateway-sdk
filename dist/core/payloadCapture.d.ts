@@ -2,14 +2,14 @@ import type { Response } from "express";
 import type { GatewayContext } from "./context";
 import type { GatewayConfig } from "./types";
 /** Sanitised end-user value: trimmed, control characters removed, secrets masked, capped. */
-export declare function cleanEndUser(raw: string | undefined): string | null;
+export declare function cleanEndUser(raw: string | undefined, mask?: (text: string) => string): string | null;
 export interface EndUser {
     endUser: string | null;
     /** The identity proxy proved itself with the SSO shared secret. */
     verified: boolean;
 }
 /** Who the agent acts for, and whether the trusted identity proxy vouched for it. */
-export declare function endUserOf(get: (name: string) => string | undefined, cfg: Pick<GatewayConfig, "ssoTrustProxyHeader" | "ssoSharedSecret" | "ssoUserHeader">): EndUser;
+export declare function endUserOf(get: (name: string) => string | undefined, cfg: Pick<GatewayConfig, "ssoTrustProxyHeader" | "ssoSharedSecret" | "ssoUserHeader">, mask?: (text: string) => string): EndUser;
 export interface CapturedResponse {
     status: number;
     contentType: string | null;

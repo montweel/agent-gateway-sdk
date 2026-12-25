@@ -28,6 +28,7 @@ export declare const MAX_REGEX_LENGTH = 256;
 export declare const MAX_REGEX_INPUT = 4096;
 export declare const MAX_IN_VALUES = 100;
 export declare const MAX_POLICY_STRING = 1000;
+export declare const NESTED_QUANTIFIER: RegExp;
 export interface PolicyInput {
     body: unknown;
     query: unknown;

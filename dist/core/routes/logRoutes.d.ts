@@ -11,8 +11,9 @@ export declare const UNKNOWN_AGENT_LABEL = "Unknown Agent";
  *   action_id               the approval / request id (#736 in Telegram and Pending Approvals)
  *   user_agent              exact, as labelled in analytics (UNKNOWN_AGENT_LABEL = none recorded)
  *   from, to                ISO timestamps
- *   shadow=1                only shadow-mode hits
- *   unknown=1               only calls that matched no rule (default deny)
+ *   shadow=1                only requests forwarded although a rule would have stopped them
+ *                           (SHADOW_* rules and monitor mode)
+ *   unknown=1               only calls that matched no rule (default deny; forwarded in monitor mode)
  */
 export declare function logFilterSql(query: Request["query"]): {
     sql: string;

@@ -23,6 +23,7 @@ import { createAgentGateway, readPersistedListenPort } from "./gateway";
 import { createConfigStore } from "./core/config";
 import { parseTargetUrl, sendCaughtError, sendError } from "./core/utils";
 import { createBaseApp, installShutdown, listen, mountAdmin } from "./host";
+import { toolsCommand } from "./toolsCli";
 import { DEFAULT_APPROVAL_WAIT_MS, createMcpHttpProxy, startMcpStdioProxy } from "./mcpProxy";
 
 const DEFAULT_PROXY_PORT = 8080;
@@ -46,8 +47,16 @@ Usage:
                                         guard an MCP server over Streamable HTTP
   agent-gateway-sdk mcp-stdio [options] -- <command> [args...]
                                         guard a local stdio MCP server (use as the command in your MCP client)
+  agent-gateway-sdk tools <list|diff|approve> [options]
+                                        review MCP tool definitions (pinning, rug-pull and poisoning detection)
   agent-gateway-sdk help                show this help
   agent-gateway-sdk --version
+
+Policy mode (start, mcp-http and mcp-stdio):
+  --monitor            MONITOR MODE (dry run): evaluate and log every rule, budget and rate limit, but
+                       forward the request. Default-deny and rule blocks are BYPASSED. Lockdown,
+                       approval-only mode, blocked callers and agent keys are still enforced.
+  MONT_MODE            "monitor" or "enforce" (overrides "mode" in config.json; --monitor wins)
 
 Options for mcp-http:
   --upstream <url>     the real MCP endpoint, e.g. http://127.0.0.1:9000/mcp
@@ -57,6 +66,7 @@ Options for mcp-http:
   --wait-seconds <n>   how long a tool call needing approval is held (default 300)
   --workspace <slug>   default workspace for calls that do not name one (header x-mont-workspace,
                        a mws_ key, or the /w/<slug><path> endpoint)
+  --server-id <id>     name to pin this server's tools under (default: derived from --upstream)
   --admin-port, --admin-host, --data-dir   as for start
   Legacy MCP clients (HTTP+SSE, 2024-11-05) connect to http://<host>:<port><path>/sse
 
@@ -66,8 +76,16 @@ Options for mcp-stdio:
   --no-admin           do not start the admin console
   --data-dir <dir>     as for start (share it between sessions to share rules and approvals)
   --workspace <slug>   the client workspace these tool calls belong to (rules, budgets, approvals)
+  --server-id <id>     name to pin this server's tools under (default: derived from the command and its
+                       arguments; set it to keep the pins when those change)
   MONT_AGENT_KEY       optional agent key (agk_...) or workspace key (mws_...) identifying this client
   Tool rules use the MCP method: "MCP /api/mcp/tools/<tool name>" (wildcards allowed).
+
+Reviewing MCP tools (works while the gateway runs):
+  tools list                                     every pinned tool: status, hash and findings
+  tools diff <server-id> <tool>                  what changed since the definition was approved
+  tools approve <server-id> <tool> --hash <h>    trust exactly the definition with this hash (12+ characters)
+  --data-dir <dir>                               the gateway's data folder (default: current folder)
 
 Options for start:
   --target <url>       upstream API to protect (saved to config.json), e.g. https://api.mystore.com
@@ -100,6 +118,7 @@ async function start(argv: string[]): Promise<void> {
       "admin-port": { type: "string" },
       "admin-host": { type: "string" },
       "data-dir": { type: "string" },
+      monitor: { type: "boolean" },
     },
     strict: true,
   });
@@ -128,7 +147,7 @@ async function start(argv: string[]): Promise<void> {
     console.log(`Upstream target set to ${parsed.url}${values.target === undefined ? " (from UPSTREAM_URL)" : ""}`);
   }
 
-  const gateway = createAgentGateway({ port: proxyPort, rulesPath, configPath, dbPath, adminPort, adminHost });
+  const gateway = createAgentGateway({ port: proxyPort, rulesPath, configPath, dbPath, adminPort, adminHost, ...monitorOption(values.monitor) });
   await gateway.ready;
 
   // ---- Public proxy listener ----
@@ -166,6 +185,11 @@ async function start(argv: string[]): Promise<void> {
   installShutdown(servers, gateway);
 }
 
+/** --monitor overrides MONT_MODE and config.json; without the flag they decide. Never saved to disk. */
+function monitorOption(flag: boolean | undefined): { mode?: "monitor" } {
+  return flag ? { mode: "monitor" } : {};
+}
+
 function dataPaths(dir: string | undefined): { dataDir: string; rulesPath: string; configPath: string; dbPath: string } {
   const dataDir = path.resolve(dir ?? process.cwd());
   fs.mkdirSync(dataDir, { recursive: true });
@@ -192,6 +216,8 @@ async function mcpHttp(argv: string[]): Promise<void> {
       "admin-host": { type: "string" },
       "data-dir": { type: "string" },
       workspace: { type: "string" },
+      "server-id": { type: "string" },
+      monitor: { type: "boolean" },
     },
     strict: true,
   });
@@ -207,12 +233,12 @@ async function mcpHttp(argv: string[]): Promise<void> {
   if (!mountPath.startsWith("/")) throw new Error("--path must start with /.");
 
   const { dataDir, rulesPath, configPath, dbPath } = dataPaths(values["data-dir"]);
-  const gateway = createAgentGateway({ port, rulesPath, configPath, dbPath, adminPort, adminHost });
+  const gateway = createAgentGateway({ port, rulesPath, configPath, dbPath, adminPort, adminHost, ...monitorOption(values.monitor) });
   await gateway.ready;
 
   const app = createBaseApp();
   app.use(gateway.approvalCallbackRouter);
-  const mcpRouter = createMcpHttpProxy(gateway, { upstreamUrl: upstream.toString(), approvalWaitMs: waitMs(values["wait-seconds"]), workspace: values.workspace });
+  const mcpRouter = createMcpHttpProxy(gateway, { upstreamUrl: upstream.toString(), approvalWaitMs: waitMs(values["wait-seconds"]), workspace: values.workspace, serverId: values["server-id"] });
   app.use(mountPath, mcpRouter);
   // Path-prefix workspace routing: http://<host>:<port>/w/<slug><path>
   app.use(`/w/:slug${mountPath}`, mcpRouter);
@@ -250,6 +276,8 @@ async function mcpStdio(argv: string[]): Promise<void> {
       "no-admin": { type: "boolean" },
       "data-dir": { type: "string" },
       workspace: { type: "string" },
+      "server-id": { type: "string" },
+      monitor: { type: "boolean" },
     },
     strict: true,
   });
@@ -258,7 +286,7 @@ async function mcpStdio(argv: string[]): Promise<void> {
   const { rulesPath, configPath, dbPath } = dataPaths(values["data-dir"]);
   const adminPort = parsePort(values["admin-port"], "--admin-port") ?? parsePort(process.env.ADMIN_PORT, "ADMIN_PORT") ?? DEFAULT_ADMIN_PORT;
   const adminHost = values["admin-host"] ?? process.env.ADMIN_HOST ?? "127.0.0.1";
-  const gateway = createAgentGateway({ port: adminPort, rulesPath, configPath, dbPath, adminPort, adminHost });
+  const gateway = createAgentGateway({ port: adminPort, rulesPath, configPath, dbPath, adminPort, adminHost, ...monitorOption(values.monitor) });
   await gateway.ready;
 
   const servers: Server[] = [];
@@ -282,12 +310,23 @@ async function mcpStdio(argv: string[]): Promise<void> {
     approvalWaitMs: waitMs(values["wait-seconds"]),
     agentKey: process.env.MONT_AGENT_KEY?.trim() || null,
     workspace: values.workspace ?? null,
+    serverId: values["server-id"],
   });
-  const code = await proxy.exited;
+  // Ctrl+C, a service manager's SIGTERM or a closed terminal: take the MCP server down with us.
+  // (Nothing can run on SIGKILL: then the server only notices that its stdin was closed.)
+  let signalCode: number | undefined;
+  for (const [signal, exitCode] of [["SIGINT", 130], ["SIGTERM", 143], ["SIGHUP", 129]] as const) {
+    process.on(signal, () => {
+      signalCode ??= exitCode;
+      setTimeout(() => process.exit(exitCode), 10_000).unref();
+      proxy.stop();
+    });
+  }
+  const exitCode = await proxy.exited;
   await Promise.all(servers.map((s) => new Promise<void>((r) => s.close(() => r()))));
   await gateway.close().catch(() => undefined);
   // Let the last protocol lines reach the client before exiting.
-  process.stdout.write("", () => process.exit(code ?? 1));
+  process.stdout.write("", () => process.exit(signalCode ?? exitCode ?? 1));
 }
 
 async function main(): Promise<void> {
@@ -310,6 +349,10 @@ async function main(): Promise<void> {
   }
   if (command === "mcp-stdio") {
     await mcpStdio(rest);
+    return;
+  }
+  if (command === "tools") {
+    process.exitCode = await toolsCommand(rest);
     return;
   }
   console.error(`Unknown command "${command}".\n`);

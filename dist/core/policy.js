@@ -1,6 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.MAX_POLICY_STRING = exports.MAX_IN_VALUES = exports.MAX_REGEX_INPUT = exports.MAX_REGEX_LENGTH = exports.MAX_POLICY_PATH_DEPTH = exports.MAX_POLICY_FIELD_LENGTH = exports.MAX_POLICY_CONDITIONS = exports.MAX_POLICY_TIERS = exports.POLICY_ROOTS = exports.POLICY_OPERATORS = void 0;
+exports.NESTED_QUANTIFIER = exports.MAX_POLICY_STRING = exports.MAX_IN_VALUES = exports.MAX_REGEX_INPUT = exports.MAX_REGEX_LENGTH = exports.MAX_POLICY_PATH_DEPTH = exports.MAX_POLICY_FIELD_LENGTH = exports.MAX_POLICY_CONDITIONS = exports.MAX_POLICY_TIERS = exports.POLICY_ROOTS = exports.POLICY_OPERATORS = void 0;
 exports.parseFieldPath = parseFieldPath;
 exports.resolveField = resolveField;
 exports.evaluateCondition = evaluateCondition;
@@ -43,7 +43,7 @@ exports.MAX_POLICY_STRING = 1000;
 const FORBIDDEN_SEGMENTS = new Set(["__proto__", "prototype", "constructor"]);
 const NUMERIC_STRING = /^-?(?:0|[1-9]\d{0,15})(?:\.\d{1,15})?$/;
 // Nested quantifiers such as (a+)+ or (a*)* are the classic catastrophic-backtracking shapes.
-const NESTED_QUANTIFIER = /\((?:[^()\\]|\\.)*[+*}](?:[^()\\]|\\.)*\)\s*[+*{]/;
+exports.NESTED_QUANTIFIER = /\((?:[^()\\]|\\.)*[+*}](?:[^()\\]|\\.)*\)\s*[+*{]/;
 function isPrimitive(v) {
     return v === null || typeof v === "string" || typeof v === "number" || typeof v === "boolean";
 }
@@ -285,7 +285,7 @@ function validateCondition(raw, where) {
             if (typeof c.value !== "string" || c.value.length === 0 || c.value.length > exports.MAX_REGEX_LENGTH) {
                 return { ok: false, message: `${where}.value must be a regular expression of 1-${exports.MAX_REGEX_LENGTH} characters.` };
             }
-            if (NESTED_QUANTIFIER.test(c.value)) {
+            if (exports.NESTED_QUANTIFIER.test(c.value)) {
                 return { ok: false, message: `${where}.value has nested quantifiers like (a+)+, which can hang the gateway. Simplify it.` };
             }
             if (c.flags !== undefined && c.flags !== "" && c.flags !== "i") {

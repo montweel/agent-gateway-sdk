@@ -4,5 +4,5 @@
     "noEmit": true,
     "rootDir": "."
   },
-  "include": ["src", "tests", "scripts/find-leads.ts", "examples/shopify-refund-demo/server.ts"]
+  "include": ["src", "tests", "benchmarks", "scripts/find-leads.ts", "examples/shopify-refund-demo/server.ts"]
 }

@@ -17,6 +17,9 @@ import type { EmergencyStore } from "./operatingMode";
 import type { Alerts } from "./alerts";
 import type { WorkspaceStore } from "./workspaces";
 import type { AuditLedger } from "./auditLedger";
+import type { PolicyModeResolver } from "./policyMode";
+import type { ToolPins } from "./toolPins";
+import type { WireDlp } from "./wireDlp";
 
 /** First-boot owner creation key. Lives in memory only; cleared once an owner exists. */
 export interface SetupState {
@@ -33,6 +36,8 @@ export interface GatewayContext {
   dbTimeoutMs: number;
   db: Db;
   config: ConfigStore;
+  /** Enforce or monitor (dry run), gateway-wide and per rule. */
+  policyMode: PolicyModeResolver;
   /** rules.json: the default workspace's rules. Other workspaces' rules live in SQLite (ctx.workspaces). */
   rules: RulesStore;
   limiters: Limiters;
@@ -49,6 +54,8 @@ export interface GatewayContext {
   approvals: ApprovalService;
   /** PII & secret scrubber applied before anything is stored or sent out. */
   redactor: Redactor;
+  /** v2.3 in-flight redaction of requests and responses (config.json "redaction"). */
+  dlp: WireDlp;
   /** MCP tool calls currently held open waiting for a decision (action id -> waiter). */
   mcpWaiters: Map<number, McpWaiter>;
   /** "<hostname>:<pid>:<nonce>": identifies this process as the owner of held MCP calls and worker leases. */
@@ -65,4 +72,6 @@ export interface GatewayContext {
   workspaces: WorkspaceStore;
   /** v2.0 hash-chained, tamper-evident audit ledger over agent_logs. */
   ledger: AuditLedger;
+  /** v2.3 MCP tool pinning and poisoning detection. */
+  toolPins: ToolPins;
 }

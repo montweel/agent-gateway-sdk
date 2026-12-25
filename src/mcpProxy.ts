@@ -35,6 +35,7 @@ import crypto from "crypto";
 import express from "express";
 import type { Request, Response, Router } from "express";
 import { spawn } from "child_process";
+import path from "path";
 import readline from "readline";
 import { Readable } from "stream";
 import type { Writable } from "stream";
@@ -881,8 +882,12 @@ export interface McpStdioProxyOptions {
 export interface McpStdioProxy {
   /** Resolves with the child's exit code when the server process ends. */
   exited: Promise<number | null>;
+  /** Closes the server's stdin, and ends the server (with its child processes on Windows) if it does not exit within STOP_GRACE_MS. */
   stop(): void;
 }
+
+/** How long a server may take to exit after its stdin was closed, and again after SIGTERM. */
+const STOP_GRACE_MS = 2_000;
 
 export function startMcpStdioProxy(gateway: AgentGateway, opts: McpStdioProxyOptions): McpStdioProxy {
   const input = opts.input ?? process.stdin;
@@ -1062,12 +1067,31 @@ export function startMcpStdioProxy(gateway: AgentGateway, opts: McpStdioProxyOpt
     });
   });
 
+  const running = (): boolean => child.exitCode === null && child.signalCode === null;
+  let stopping = false;
+
+  /** On Windows the server is usually behind cmd.exe, and killing that alone would leave the server running. */
+  function killTree(): void {
+    if (process.platform !== "win32" || child.pid === undefined) {
+      child.kill("SIGTERM");
+      setTimeout(() => running() && child.kill("SIGKILL"), STOP_GRACE_MS).unref();
+      return;
+    }
+    const taskkill = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe");
+    spawn(taskkill, ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true }).on("error", () => child.kill());
+  }
+
   return {
     exited,
     stop() {
+      if (stopping) return;
+      stopping = true;
       shutdown.abort();
-      rl.close();
-      if (child.exitCode === null) child.kill();
+      rl.close(); // ends the server's stdin once the calls already allowed have reached it
+      if (running()) {
+        const force = setTimeout(() => running() && killTree(), STOP_GRACE_MS);
+        child.once("exit", () => clearTimeout(force));
+      }
     },
   };
 }

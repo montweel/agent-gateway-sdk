@@ -63,7 +63,7 @@ async function open(dataDir) {
         throw new Error(`No logs.db in ${dataDir}. Point --data-dir at the gateway's data folder.`);
     const db = (0, db_1.createDatabase)(dbPath);
     await db.run("PRAGMA busy_timeout = 5000");
-    if (!(await db.get("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'tool_schema_pins'"))) {
+    if (!(await db.get("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'tool_schema_pins' LIMIT 1"))) {
         await db.close();
         throw new Error("This database has no tool pins yet. Start the gateway once with this version first.");
     }

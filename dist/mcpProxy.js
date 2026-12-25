@@ -50,6 +50,7 @@ exports.startMcpStdioProxy = startMcpStdioProxy;
 const crypto_1 = __importDefault(require("crypto"));
 const express_1 = __importDefault(require("express"));
 const child_process_1 = require("child_process");
+const path_1 = __importDefault(require("path"));
 const readline_1 = __importDefault(require("readline"));
 const stream_1 = require("stream");
 const constants_1 = require("./core/constants");
@@ -790,6 +791,8 @@ function createMcpHttpProxy(gateway, opts) {
     router.delete("/", (req, res) => void passthrough("DELETE")(req, res));
     return router;
 }
+/** How long a server may take to exit after its stdin was closed, and again after SIGTERM. */
+const STOP_GRACE_MS = 2000;
 function startMcpStdioProxy(gateway, opts) {
     const input = opts.input ?? process.stdin;
     const output = opts.output ?? process.stdout;
@@ -967,13 +970,30 @@ function startMcpStdioProxy(gateway, opts) {
             resolve(null);
         });
     });
+    const running = () => child.exitCode === null && child.signalCode === null;
+    let stopping = false;
+    /** On Windows the server is usually behind cmd.exe, and killing that alone would leave the server running. */
+    function killTree() {
+        if (process.platform !== "win32" || child.pid === undefined) {
+            child.kill("SIGTERM");
+            setTimeout(() => running() && child.kill("SIGKILL"), STOP_GRACE_MS).unref();
+            return;
+        }
+        const taskkill = path_1.default.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe");
+        (0, child_process_1.spawn)(taskkill, ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true }).on("error", () => child.kill());
+    }
     return {
         exited,
         stop() {
+            if (stopping)
+                return;
+            stopping = true;
             shutdown.abort();
-            rl.close();
-            if (child.exitCode === null)
-                child.kill();
+            rl.close(); // ends the server's stdin once the calls already allowed have reached it
+            if (running()) {
+                const force = setTimeout(() => running() && killTree(), STOP_GRACE_MS);
+                child.once("exit", () => clearTimeout(force));
+            }
         },
     };
 }

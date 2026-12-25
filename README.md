@@ -395,7 +395,7 @@ Gateway-wide or per-rule [monitor mode](#monitor-mode-dry-run) makes redaction a
   `row_hash = SHA-256(prev_hash + id, timestamp, caller, route, decision, redacted request, …, end user, approver, redacted response)`.
   - **Verify Audit Ledger** (Pro; Audit Logs page, or `GET /audit/verify`) re-hashes the chain and pinpoints any edited, deleted, inserted or truncated row.
   - Retention pruning keeps the chain verifiable.
-  - Several gateway processes can share one database safely.
+  - Several gateway processes can share one database safely. Upgrade them together: one older than v2.3 can break the chain for all of them.
   - The daily digest carries the chain head, giving you an off-box copy.
   - Ledgers sealed by older versions still verify after upgrading.
 - **Request and response capture.** Each audit row keeps the redacted request (body, query, headers). With `audit.capturePayloads` on (the default), it also keeps the redacted **upstream response**: status, content type and body, up to 64 KB. That includes the response to an approved, replayed request.
@@ -568,7 +568,7 @@ The image is a multi-stage build on Node 22 (Debian bookworm-slim, glibc, for th
 |---|---|
 | `start` | `--target <url>`, `--port`, `--host`, `--admin-port`, `--admin-host`, `--data-dir` |
 | `mcp-http` | `--upstream <url>` (required), `--port` (8090), `--host`, `--path` (`/mcp`), `--wait-seconds` (300), `--workspace <slug>`, `--server-id <name>`, `--admin-port`, `--admin-host`, `--data-dir` |
-| `mcp-stdio` | `--wait-seconds`, `--admin-port` (skipped if busy), `--no-admin`, `--data-dir` (share it between sessions to share rules and approvals), `--workspace <slug>`, `--server-id <name>`, then `-- <server command>` |
+| `mcp-stdio` | `--wait-seconds`, `--admin-port` (skipped if busy), `--no-admin`, `--data-dir` (share it between sessions to share rules and approvals), `--workspace <slug>`, `--server-id <name>`, then `-- <server command>`. Stopping it (Ctrl+C, `SIGTERM`) also ends the server. If it is killed outright (`SIGKILL`, Task Manager), the operating system gives it no chance to: a server that ignores its closed stdin then keeps running and must be ended by hand |
 | `tools` | `list`, `diff <server-id> <tool>` or `approve <server-id> <tool> --hash <hash>`, with `--data-dir` |
 | `--version`, `help` | |
 

@@ -42,10 +42,13 @@ import type { Db } from "./db";
  * from the end is caught by the stored head; truncating old rows is only allowed through the
  * retention checkpoint, which records the hash of the last row removed.
  *
- * Sealing is a deterministic function of the previous sealed row and the row itself, so any
- * number of gateway processes sharing one SQLite file can seal concurrently and always compute
- * identical values (each UPDATE is conditional on the row still being unsealed). Rows are written
- * unsealed by the request path (no extra latency, no lock) and sealed within about a second.
+ * Any number of gateway processes sharing one SQLite file can seal concurrently. Sealing a batch is
+ * one compare-and-swap UPDATE: it applies to all of its rows, and only while every one of them is
+ * unsealed AND the hash the first links to is that of the row really before it (see SEAL_SQL). SQLite
+ * runs an UPDATE under its write lock, so
+ * a process working from an outdated view changes nothing and reads again. Rows are written unsealed
+ * by the request path (no extra latency, no lock) and sealed within about a second. (Processes older
+ * than v2.3 lack the second condition: do not let one share the database.)
  *
  * Limits (also in the README): an attacker with write access to the database file can rewrite the
  * whole chain AND the head. To make that detectable too, the head hash is included in the daily

@@ -4,9 +4,12 @@ exports.cleanEndUser = cleanEndUser;
 exports.endUserOf = endUserOf;
 exports.formatResponse = formatResponse;
 exports.captureResponse = captureResponse;
+const db_1 = require("./db");
 const constants_1 = require("./constants");
 const crypto_1 = require("./crypto");
 const redactor_1 = require("./redactor");
+/** The agent already has its answer, so recording it can wait far longer than a request could (but less than RESPONSE_CAPTURE_GRACE_MS). */
+const STORE_RETRY_MS = 20000;
 /**
  * Compliance audit trail: who the agent acted for, and what came back.
  *
@@ -93,7 +96,7 @@ function formatResponse(ctx, c) {
 /** Stores the response on its audit row and lets the ledger seal it. Best effort, never throws. */
 async function store(ctx, logId, payload) {
     try {
-        const r = await ctx.db.run("UPDATE agent_logs SET response_payload = ?, response_pending = NULL WHERE id = ? AND row_hash IS NULL", [payload, logId]);
+        const r = await (0, db_1.retryBusy)(() => ctx.db.run("UPDATE agent_logs SET response_payload = ?, response_pending = NULL WHERE id = ? AND row_hash IS NULL", [payload, logId]), STORE_RETRY_MS);
         if (r.changes === 0)
             console.warn(`Audit row #${logId} was sealed before its response arrived; the response was not recorded.`);
         ctx.ledger.kick();

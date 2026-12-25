@@ -51,10 +51,13 @@ const constants_1 = require("./constants");
  * from the end is caught by the stored head; truncating old rows is only allowed through the
  * retention checkpoint, which records the hash of the last row removed.
  *
- * Sealing is a deterministic function of the previous sealed row and the row itself, so any
- * number of gateway processes sharing one SQLite file can seal concurrently and always compute
- * identical values (each UPDATE is conditional on the row still being unsealed). Rows are written
- * unsealed by the request path (no extra latency, no lock) and sealed within about a second.
+ * Any number of gateway processes sharing one SQLite file can seal concurrently. Sealing a batch is
+ * one compare-and-swap UPDATE: it applies to all of its rows, and only while every one of them is
+ * unsealed AND the hash the first links to is that of the row really before it (see SEAL_SQL). SQLite
+ * runs an UPDATE under its write lock, so
+ * a process working from an outdated view changes nothing and reads again. Rows are written unsealed
+ * by the request path (no extra latency, no lock) and sealed within about a second. (Processes older
+ * than v2.3 lack the second condition: do not let one share the database.)
  *
  * Limits (also in the README): an attacker with write access to the database file can rewrite the
  * whole chain AND the head. To make that detectable too, the head hash is included in the daily
@@ -65,6 +68,8 @@ const CHECKPOINT_KEY = "audit_chain_checkpoint";
 const HEAD_KEY = "audit_chain_head";
 const SEAL_BATCH = 500;
 const VERIFY_PAGE = 2000;
+/** Attempts in a row that sealed nothing because another process was faster, before the next kick. */
+const MAX_STALE_ROUNDS = 10;
 const LEDGER_COLUMNS = "id, timestamp, method, path, status, user_agent, agent_key, action_id, caller_ip, detail, amount, workspace_id, shadow, request_snapshot, original_payload, modified_payload, end_user, end_user_verified, approved_by, response_payload, policy_mode, tool_schema_hash, redaction, response_pending, prev_hash, row_hash";
 function computeRowHash(prevHash, r) {
     const caller = `${r.agent_key ?? ""}|${r.caller_ip ?? ""}`;
@@ -100,6 +105,29 @@ function computeRowHash(prevHash, r) {
     const canonical = JSON.stringify(fields);
     return crypto_1.default.createHash("sha256").update(`${prevHash}\n${canonical}`, "utf8").digest("hex");
 }
+/**
+ * Seals a batch: all of its rows or none. ?1 = JSON [[id, response_pending as read, prev, hash], ...],
+ * ?2 = number of rows, ?3 = id of the first, ?4 = the hash the first links to.
+ *
+ * The count is short if a row was sealed, pruned, or changed after we read it (its response landed),
+ * so no hash is ever computed over stale content. The last condition compares ?4 with what the chain
+ * really ends in just before the first row: the hash of the nearest lower id (ids can have gaps),
+ * which is NULL, so never equal, while that row is unsealed; or, for the oldest row, the retention
+ * checkpoint or the genesis hash.
+ */
+const SEAL_SQL = `
+  WITH batch AS MATERIALIZED (
+    SELECT json_extract(value, '$[0]') AS id, json_extract(value, '$[1]') AS pending, json_extract(value, '$[2]') AS prev, json_extract(value, '$[3]') AS hash
+    FROM json_each(?1)
+  )
+  UPDATE agent_logs SET prev_hash = batch.prev, row_hash = batch.hash, response_pending = NULL
+  FROM batch
+  WHERE agent_logs.id = batch.id
+    AND ?2 = (SELECT COUNT(*) FROM batch b JOIN agent_logs a ON a.id = b.id WHERE a.row_hash IS NULL AND a.response_pending IS b.pending)
+    AND ?4 = CASE WHEN EXISTS (SELECT 1 FROM agent_logs p WHERE p.id < ?3)
+          THEN (SELECT p.row_hash FROM agent_logs p WHERE p.id = (SELECT MAX(id) FROM agent_logs WHERE id < ?3))
+          ELSE COALESCE((SELECT json_extract(value, '$.hash') FROM system_settings WHERE key = '${CHECKPOINT_KEY}'), '${exports.GENESIS_HASH}')
+        END`;
 function parsePoint(value) {
     if (!value)
         return null;
@@ -128,52 +156,42 @@ function createAuditLedger(db) {
     }
     async function sealOnce() {
         let total = 0;
+        let staleRounds = 0;
         for (;;) {
             if (stopped)
                 return total;
             const checkpoint = parsePoint(await setting(CHECKPOINT_KEY));
             const last = await db.get("SELECT id, row_hash FROM agent_logs WHERE row_hash IS NOT NULL ORDER BY id DESC LIMIT 1");
-            let prev = last?.row_hash ?? checkpoint?.hash ?? exports.GENESIS_HASH;
+            const start = last?.row_hash ?? checkpoint?.hash ?? exports.GENESIS_HASH;
             const after = last?.id ?? checkpoint?.id ?? 0;
             const rows = await db.all(`SELECT ${LEDGER_COLUMNS} FROM agent_logs WHERE row_hash IS NULL AND id > ? ORDER BY id LIMIT ?`, [after, SEAL_BATCH]);
             if (rows.length === 0)
                 return total;
-            let lastPoint = null;
-            let waiting = false;
             const graceCutoff = Date.now() - constants_1.RESPONSE_CAPTURE_GRACE_MS;
+            const batch = [];
+            let prev = start;
             for (const r of rows) {
                 // Its response is still in flight: everything from here on waits (rows seal in id order).
-                if (r.response_pending && Date.parse(r.timestamp) > graceCutoff) {
-                    waiting = true;
+                if (r.response_pending && Date.parse(r.timestamp) > graceCutoff)
                     break;
-                }
                 const hash = computeRowHash(prev, r);
-                // "response_pending IS ?" makes the seal fail if the response landed after we read the row,
-                // so the hash is never computed over stale content.
-                const u = await db.run("UPDATE agent_logs SET prev_hash = ?, row_hash = ?, response_pending = NULL WHERE id = ? AND row_hash IS NULL AND response_pending IS ?", [prev, hash, r.id, r.response_pending]);
-                if (u.changes === 0) {
-                    // Another process sealed it first (same inputs, so the same hash): continue from its value.
-                    const sealed = await db.get("SELECT row_hash FROM agent_logs WHERE id = ?", [r.id]);
-                    // Row vanished (pruned) or changed under us (its response landed): start over from the new tail.
-                    if (!sealed?.row_hash) {
-                        waiting = Boolean(sealed);
-                        break;
-                    }
-                    prev = sealed.row_hash;
-                }
-                else {
-                    prev = hash;
-                    total++;
-                }
-                lastPoint = { id: r.id, hash: prev };
+                batch.push([r.id, r.response_pending, prev, hash]);
+                prev = hash;
             }
-            if (lastPoint)
-                await advance(HEAD_KEY, lastPoint);
-            if (waiting) {
-                if (!lastPoint)
-                    return total; // nothing could move; the next kick / tick retries
-                continue; // sealed some rows before the one that changed: retry from the new tail
+            if (batch.length === 0)
+                return total; // the next kick / tick retries
+            const u = await db.run(SEAL_SQL, [JSON.stringify(batch), batch.length, batch[0][0], start]);
+            if (u.changes === 0) {
+                // Another process sealed first, or a row changed after we read it: start over from the new tail.
+                if (++staleRounds >= MAX_STALE_ROUNDS)
+                    return total; // the next kick / tick retries
+                continue;
             }
+            staleRounds = 0;
+            total += batch.length;
+            await advance(HEAD_KEY, { id: batch[batch.length - 1][0], hash: prev });
+            if (batch.length < rows.length)
+                return total; // the next kick / tick seals the rest, in one batch again
             if (rows.length < SEAL_BATCH)
                 return total;
             // Long backlog (first start after an upgrade): let request traffic in between batches.

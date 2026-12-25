@@ -116,6 +116,7 @@ export interface McpStdioProxyOptions {
 export interface McpStdioProxy {
     /** Resolves with the child's exit code when the server process ends. */
     exited: Promise<number | null>;
+    /** Closes the server's stdin, and ends the server (with its child processes on Windows) if it does not exit within STOP_GRACE_MS. */
     stop(): void;
 }
 export declare function startMcpStdioProxy(gateway: AgentGateway, opts: McpStdioProxyOptions): McpStdioProxy;

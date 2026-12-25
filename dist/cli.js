@@ -301,11 +301,21 @@ async function mcpStdio(argv) {
         workspace: values.workspace ?? null,
         serverId: values["server-id"],
     });
-    const code = await proxy.exited;
+    // Ctrl+C, a service manager's SIGTERM or a closed terminal: take the MCP server down with us.
+    // (Nothing can run on SIGKILL: then the server only notices that its stdin was closed.)
+    let signalCode;
+    for (const [signal, exitCode] of [["SIGINT", 130], ["SIGTERM", 143], ["SIGHUP", 129]]) {
+        process.on(signal, () => {
+            signalCode ?? (signalCode = exitCode);
+            setTimeout(() => process.exit(exitCode), 10000).unref();
+            proxy.stop();
+        });
+    }
+    const exitCode = await proxy.exited;
     await Promise.all(servers.map((s) => new Promise((r) => s.close(() => r()))));
     await gateway.close().catch(() => undefined);
     // Let the last protocol lines reach the client before exiting.
-    process.stdout.write("", () => process.exit(code ?? 1));
+    process.stdout.write("", () => process.exit(signalCode ?? exitCode ?? 1));
 }
 async function main() {
     const [command, ...rest] = process.argv.slice(2);

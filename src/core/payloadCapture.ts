@@ -1,9 +1,13 @@
 import type { Response } from "express";
 import type { GatewayContext } from "./context";
 import type { GatewayConfig } from "./types";
+import { retryBusy } from "./db";
 import { MAX_END_USER_LENGTH, MAX_RESPONSE_CAPTURE_BYTES, SSO_SECRET_HEADER } from "./constants";
 import { safeEqualStrings } from "./crypto";
 import { scrubSecrets } from "./redactor";
+
+/** The agent already has its answer, so recording it can wait far longer than a request could (but less than RESPONSE_CAPTURE_GRACE_MS). */
+const STORE_RETRY_MS = 20_000;
 
 /**
  * Compliance audit trail: who the agent acted for, and what came back.
@@ -106,7 +110,10 @@ export function formatResponse(ctx: GatewayContext, c: CapturedResponse): string
 /** Stores the response on its audit row and lets the ledger seal it. Best effort, never throws. */
 async function store(ctx: GatewayContext, logId: number, payload: string): Promise<void> {
   try {
-    const r = await ctx.db.run("UPDATE agent_logs SET response_payload = ?, response_pending = NULL WHERE id = ? AND row_hash IS NULL", [payload, logId]);
+    const r = await retryBusy(
+      () => ctx.db.run("UPDATE agent_logs SET response_payload = ?, response_pending = NULL WHERE id = ? AND row_hash IS NULL", [payload, logId]),
+      STORE_RETRY_MS
+    );
     if (r.changes === 0) console.warn(`Audit row #${logId} was sealed before its response arrived; the response was not recorded.`);
     ctx.ledger.kick();
   } catch (err) {

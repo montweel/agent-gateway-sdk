@@ -9,7 +9,10 @@ export interface WorkerCount {
     /** Where the setting came from; null = nobody set it. */
     source: "--workers" | "MONT_WORKERS" | "config.json" | null;
 }
-/** Half of the logical cores, at least 2 and at most 4. More has to be asked for by number. */
+/**
+ * Half of the logical cores, at least 2 and at most 4. More has to be asked for by number. With a single
+ * core there is nothing to spread over: one process, without a cluster and on every plan.
+ */
 export declare function autoWorkers(cores?: number): number;
 /** The flag wins over the environment, which wins over config.json. The default is one process. */
 export declare function requestedWorkers(flag: string | undefined, configPath: string): WorkerCount;

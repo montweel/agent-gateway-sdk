@@ -14,8 +14,13 @@ const config_1 = require("../core/config");
 exports.MAX_WORKERS = 64;
 /** Most of the gain comes with the first few. More compete with the primary, and often the upstream, for the same cores. */
 exports.MAX_AUTO_WORKERS = 4;
-/** Half of the logical cores, at least 2 and at most 4. More has to be asked for by number. */
+/**
+ * Half of the logical cores, at least 2 and at most 4. More has to be asked for by number. With a single
+ * core there is nothing to spread over: one process, without a cluster and on every plan.
+ */
 function autoWorkers(cores = os_1.default.availableParallelism()) {
+    if (cores <= 1)
+        return 1;
     return Math.min(Math.max(2, Math.floor(cores / 2)), exports.MAX_AUTO_WORKERS);
 }
 function parse(value, source) {

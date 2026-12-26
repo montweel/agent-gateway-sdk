@@ -3,7 +3,7 @@
   "name": "io.github.montweel/agent-gateway-sdk",
   "title": "Mont Agent Gateway",
   "description": "Fail-closed MCP firewall proxy: allow/block/approve tool calls, phone approvals, hash-chained audit",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "websiteUrl": "https://montweel.com",
   "repository": {
     "url": "https://github.com/montweel/agent-gateway-sdk",
@@ -14,7 +14,7 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "agent-gateway-sdk",
-      "version": "2.3.0",
+      "version": "2.4.0",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"
@@ -68,7 +68,7 @@
     },
     {
       "registryType": "oci",
-      "identifier": "ghcr.io/montweel/agent-gateway:2.3.0",
+      "identifier": "ghcr.io/montweel/agent-gateway:2.4.0",
       "runtimeHint": "docker",
       "transport": {
         "type": "stdio"

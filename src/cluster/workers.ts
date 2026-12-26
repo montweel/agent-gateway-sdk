@@ -15,8 +15,12 @@ export interface WorkerCount {
   source: "--workers" | "MONT_WORKERS" | "config.json" | null;
 }
 
-/** Half of the logical cores, at least 2 and at most 4. More has to be asked for by number. */
+/**
+ * Half of the logical cores, at least 2 and at most 4. More has to be asked for by number. With a single
+ * core there is nothing to spread over: one process, without a cluster and on every plan.
+ */
 export function autoWorkers(cores: number = os.availableParallelism()): number {
+  if (cores <= 1) return 1;
   return Math.min(Math.max(2, Math.floor(cores / 2)), MAX_AUTO_WORKERS);
 }
 

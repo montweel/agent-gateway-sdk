@@ -1,0 +1,2 @@
+# Only dist/ is published (see "files" in ../package.json).
+README.md

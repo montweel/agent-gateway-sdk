@@ -125,6 +125,7 @@ Then open the admin console. **Gateway Setup** walks you through the rest withou
 - **About 2 ms median latency:** 1.2–1.6 ms through the HTTP proxy at 50–600 req/s, and 1.9–2.5 ms with wire DLP at 50–400 req/s. A direct call without Mont took 0.1 ms.
 - **900 req/s sustained** through one gateway with p95 ≤ 25 ms and p99 ≤ 50 ms, or 600 req/s with DLP scanning both directions.
 - **0 errors, 0 lost audit rows and 0 leaked secrets** in 212,670 load-test requests. Every hash chain verified afterwards.
+- **Batched audit writes (v2.4):** all waiting audit rows go to SQLite in one statement. That takes about 10x less of the main thread's time than one statement per row, with the same durability and hash chain.
 - **15 of 16 chaos scenarios passed:** crashes, corrupt rules, and locked or broken databases all fail closed. The exception is an operating-system limit: after a `SIGKILL`, an MCP server that ignores its closed stdin keeps running.
 
 | Workload | Load | Throughput | p50 | p95 | p99 |
@@ -133,12 +134,14 @@ Then open the admin console. **Gateway Setup** walks you through the rest withou
 | HTTP + wire DLP, both directions | paced arrivals | **598 req/s** | 7.3 ms | 21.7 ms | 31.6 ms |
 | MCP `tools/call` + tool pins + DLP | 10 connections | **1,257 req/s** | 7.2 ms | 13.1 ms | 16.9 ms |
 
-Several processes can share one `logs.db`. They write to the same file, so this buys integrity, not speed, and tail latency under a burst is much higher than in the table above:
+Several processes can share one `logs.db`. They write to the same file, so a second process adds some throughput, a fourth hardly any more, and tail latency under a burst is higher than in the table above:
 
 | Shared `logs.db`, burst of 25 connections per process | Combined throughput | Worst p99 | Lost or duplicate audit rows | Hash chain |
 |---|---|---|---|---|
-| 2 processes | 1,224 req/s | 297 ms | 0 | intact |
-| 4 processes | 1,030 req/s | 1,133 ms | 0 | intact |
+| 2 processes | 2,284 req/s | 59 ms | 0 | intact |
+| 4 processes | 2,315 req/s | 237 ms | 0 | intact |
+
+Medians of 3 runs of the shared-database scenario. The batched audit writer in v2.4 made the difference: v2.3 code measured the same way had a worst p99 of 199 ms with 2 processes and 736 ms with 4.
 
 To use more CPU cores for more throughput, run one gateway with several workers instead (Pro and Agency). See [cluster mode](#multi-core-cluster-mode-pro-and-agency).
 
@@ -165,7 +168,7 @@ npx agent-gateway-sdk mcp-http --upstream https://mcp.example.com/mcp --workers 
 
 Medians of 3 rounds on the laptop described above, with the load generator and upstream on the same machine. Every request had one audit row, no secret leaked, and every hash chain verified. Run `npm run benchmark:cluster` to measure your own hardware. On this laptop two workers bring most of the gain. It has 2 fast and 8 slow cores, which the clients and the upstream also use, so further workers mostly land on slow ones. The primary was less than half busy with 4 workers. A server with more equal cores should gain more, but that has not been measured. At 32 connections, 2 or 4 workers brought between 0% and +50%.
 
-- **How many:** `auto` is half of the logical CPU cores, at least 2 and at most 4. Ask for more by number, for example `--workers 8`. You can also set `MONT_WORKERS` or `"workers"` in `config.json`. The flag wins over the variable, which wins over the file.
+- **How many:** `auto` is half of the logical CPU cores, at least 2 and at most 4. On a single core it is 1: one ordinary process, on every plan. Ask for more by number, for example `--workers 8`. You can also set `MONT_WORKERS` or `"workers"` in `config.json`. The flag wins over the variable, which wins over the file.
 - **License:** more than one worker needs an active Pro or Agency license; the 7-day trial counts as Pro. Without one the gateway prints the reason and exits with code 1. It never falls back to one worker silently. `--workers 1`, the default, is free on every plan, never throttled, and runs without any cluster code. If a license ends while the cluster runs, it keeps running until the next restart.
 - **Same answers everywhere:** limits and budgets are counted in one place. When an admin locks the gateway down, changes rules, approves a tool or revokes a key, the change is confirmed after all workers have it. A worker that does not answer within one second gets it as soon as it is free. Files edited by hand, and changes made by another process on the same `logs.db`, are picked up within a fraction of a second.
 - **Fail-closed:** a worker forwards a request only after the primary has confirmed its audit row. If the primary is gone or takes longer than 4 seconds, the agent gets `503`.
@@ -519,7 +522,7 @@ Each **workspace** has its own rules, budgets, upstream URL, emergency switch, b
 
 ## Deploy with Docker
 
-The official image is **`ghcr.io/montweel/agent-gateway`** (`linux/amd64` and `linux/arm64`). Tags: `latest`, `<major>.<minor>` (e.g. `2.3`) and the exact version (e.g. `2.3.0`).
+The official image is **`ghcr.io/montweel/agent-gateway`** (`linux/amd64` and `linux/arm64`). Tags: `latest`, `<major>.<minor>` (e.g. `2.4`) and the exact version (e.g. `2.4.0`).
 
 Copy [`docker-compose.yml`](docker-compose.yml) next to your other services, then:
 
@@ -643,9 +646,9 @@ npm run keygen -- verify MONT-V2.eyJ2Ijoy...
 ```bash
 npm install && npm --prefix dashboard install
 npm run typecheck      # gateway + tools
-npm test               # 15 files, 290 tests: fail-closed chaos, v1.2, v1.3 shop kit, v2.0 enterprise, owner UX,
+npm test               # 16 files, 304 tests: fail-closed chaos, v1.2, v1.3 shop kit, v2.0 enterprise, owner UX,
                        # audit trail, compliance, secret masking, license gating, Community phone approvals,
-                       # monitor mode, tool pinning, wire redaction, shared database, cluster mode
+                       # monitor mode, tool pinning, wire redaction, shared database, cluster mode, audit writer
 npm run check:server-json   # server.json (MCP Registry) matches package.json
 npm run build:all      # dist/ + dashboard/dist/
 npm run dev            # gateway with reload; dashboard: npm --prefix dashboard run dev

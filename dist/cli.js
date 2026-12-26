@@ -64,8 +64,8 @@ Policy mode (start, mcp-http and mcp-stdio):
 
 Multi-core cluster mode (start and mcp-http; Pro and Agency):
   --workers <n|auto>   worker processes that serve agents on the same port (default 1, at most ${workers_1.MAX_WORKERS}).
-                       "auto" = half of the CPU cores, from 2 to ${workers_1.MAX_AUTO_WORKERS}. One more process owns logs.db,
-                       approvals and the admin console.
+                       "auto" = half of the CPU cores, from 2 to ${workers_1.MAX_AUTO_WORKERS} (1 on a single core).
+                       With 2 or more, one more process owns logs.db, approvals and the admin console.
   MONT_WORKERS         the same, as an environment variable (or "workers" in config.json; the flag wins)
 
 Options for mcp-http:
@@ -172,6 +172,8 @@ async function serve(o) {
         await (0, primary_1.startCluster)({ ...o, label });
         return;
     }
+    if (o.workers.auto)
+        console.log("Workers: auto = 1 on this machine (a single CPU core): one process, no cluster.");
     const gateway = (0, gateway_1.createAgentGateway)(o.options);
     await gateway.ready;
     const servers = [

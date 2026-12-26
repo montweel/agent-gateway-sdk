@@ -10,6 +10,7 @@ import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
+import os from "node:os";
 import path from "node:path";
 import { after, describe, test } from "node:test";
 import { ADMIN_TOKEN, closeServer, listen, onCleanup, runCleanups, sleep, sqliteAll, sqliteGet, sqliteRun, tempDir, waitFor } from "./helpers";
@@ -267,8 +268,8 @@ describe("how many workers", () => {
     }
   };
 
-  test("auto is half of the cores, from 2 to 4; more can still be asked for by number", () => {
-    assert.deepEqual([1, 2, 4, 6, 8, 12, 128].map((n) => autoWorkers(n)), [2, 2, 2, 3, 4, 4, 4]);
+  test("auto is 1 on a single core, else half of the cores from 2 to 4; more can still be asked for by number", () => {
+    assert.deepEqual([0, 1, 2, 4, 6, 8, 12, 128].map((n) => autoWorkers(n)), [1, 1, 2, 2, 3, 4, 4, 4]);
     assert.equal(MAX_AUTO_WORKERS, 4);
     const none = path.join(dataDir(), "config.json");
     withEnv(undefined, () => assert.deepEqual(["6", "8", "64"].map((n) => requestedWorkers(n, none).count), [6, 8, 64]));
@@ -436,13 +437,13 @@ describe("license", () => {
     const mcp = ["mcp-http", "--upstream", "http://127.0.0.1:9/mcp"];
     const asked: Array<[string, string[], Record<string, string>]> = [
       [dir, ["start", "--workers", "2"], {}],
-      [dir, ["start", "--workers", "auto"], {}],
       [dir, [...mcp, "--workers", "2"], {}],
       [dir, ["start"], { MONT_WORKERS: "2" }],
       [viaConfig, ["start"], {}],
       [dir, ["start", "--workers", "2"], { MONT_LICENSE_KEY: testLicense("PRO", { expiresAt: Date.now() - 1000 }) }],
       [dir, ["start", "--workers", "2"], { MONT_LICENSE_KEY: "not-a-license" }],
     ];
+    if (os.availableParallelism() > 1) asked.push([dir, ["start", "--workers", "auto"], {}]);
     for (const [where, args, env] of asked) {
       const c = cli(where, [...args, "--data-dir", where, ...(await ports())], env);
       assert.equal(await c.exit, 1, c.output());
@@ -457,6 +458,15 @@ describe("license", () => {
     const info = await g.info();
     assert.deepEqual([info.enabled, info.workers, info.primaryPid, info.list], [false, 1, g.child.pid, []]);
     assert.equal((await g.admin("GET", "/license")).data.tier, "COMMUNITY");
+    assert.equal(await g.stop(), 0);
+  });
+
+  test("Community: --workers auto on a single core runs, as one process", async () => {
+    const oneCore = path.join(__dirname, "fixtures", "one-core.cjs").replace(/\\/g, "/");
+    const g = await start({ dir: await communityDir(), workers: "auto", license: "", env: { NODE_OPTIONS: `--require "${oneCore}"` } });
+    const info = await g.info();
+    assert.deepEqual([info.enabled, info.workers, info.primaryPid, info.list], [false, 1, g.child.pid, []]);
+    assert.match(g.output(), /auto = 1 on this machine/);
     assert.equal(await g.stop(), 0);
   });
 

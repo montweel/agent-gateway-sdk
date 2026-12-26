@@ -1,7 +1,7 @@
 import type { LicenseStatus } from "../core/license";
 export declare const MAX_WORKERS = 64;
-/** The primary's one SQLite writer is busy long before more workers than this would help. */
-export declare const MAX_AUTO_WORKERS = 8;
+/** Most of the gain comes with the first few. More compete with the primary, and often the upstream, for the same cores. */
+export declare const MAX_AUTO_WORKERS = 4;
 export interface WorkerCount {
     count: number;
     /** Asked for as "auto". */
@@ -9,7 +9,7 @@ export interface WorkerCount {
     /** Where the setting came from; null = nobody set it. */
     source: "--workers" | "MONT_WORKERS" | "config.json" | null;
 }
-/** One core stays free for the primary process, which owns SQLite. */
+/** Half of the logical cores, at least 2 and at most 4. More has to be asked for by number. */
 export declare function autoWorkers(cores?: number): number;
 /** The flag wins over the environment, which wins over config.json. The default is one process. */
 export declare function requestedWorkers(flag: string | undefined, configPath: string): WorkerCount;

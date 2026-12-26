@@ -12,11 +12,11 @@ exports.requireClusterLicense = requireClusterLicense;
 const os_1 = __importDefault(require("os"));
 const config_1 = require("../core/config");
 exports.MAX_WORKERS = 64;
-/** The primary's one SQLite writer is busy long before more workers than this would help. */
-exports.MAX_AUTO_WORKERS = 8;
-/** One core stays free for the primary process, which owns SQLite. */
+/** Most of the gain comes with the first few. More compete with the primary, and often the upstream, for the same cores. */
+exports.MAX_AUTO_WORKERS = 4;
+/** Half of the logical cores, at least 2 and at most 4. More has to be asked for by number. */
 function autoWorkers(cores = os_1.default.availableParallelism()) {
-    return Math.max(1, Math.min(cores - 1, exports.MAX_AUTO_WORKERS));
+    return Math.min(Math.max(2, Math.floor(cores / 2)), exports.MAX_AUTO_WORKERS);
 }
 function parse(value, source) {
     const text = typeof value === "string" ? value.trim().toLowerCase() : value;

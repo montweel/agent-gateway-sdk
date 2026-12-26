@@ -10,12 +10,12 @@ import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
-import os from "node:os";
 import path from "node:path";
 import { after, describe, test } from "node:test";
 import { ADMIN_TOKEN, closeServer, listen, onCleanup, runCleanups, sleep, sqliteAll, sqliteGet, sqliteRun, tempDir, waitFor } from "./helpers";
 import { testLicense } from "./testLicense";
 import type { ClusterInfo } from "../src/cluster/info";
+import { trackHandovers } from "../src/cluster/handover";
 import { createPeer } from "../src/cluster/peer";
 import type { Peer } from "../src/cluster/peer";
 import { topicOf } from "../src/cluster/protocol";
@@ -267,8 +267,11 @@ describe("how many workers", () => {
     }
   };
 
-  test("auto leaves a core for the primary and is capped", () => {
-    assert.deepEqual([1, 2, 4, 9, 128].map((n) => autoWorkers(n)), [1, 1, 3, 8, MAX_AUTO_WORKERS]);
+  test("auto is half of the cores, from 2 to 4; more can still be asked for by number", () => {
+    assert.deepEqual([1, 2, 4, 6, 8, 12, 128].map((n) => autoWorkers(n)), [2, 2, 2, 3, 4, 4, 4]);
+    assert.equal(MAX_AUTO_WORKERS, 4);
+    const none = path.join(dataDir(), "config.json");
+    withEnv(undefined, () => assert.deepEqual(["6", "8", "64"].map((n) => requestedWorkers(n, none).count), [6, 8, 64]));
   });
 
   test("the flag wins over MONT_WORKERS, which wins over config.json; the default is one", () => {
@@ -341,6 +344,89 @@ describe("calls between processes", () => {
   });
 });
 
+describe("connections on their way to a worker that dies", () => {
+  /** A ChildProcess as far as trackHandovers() looks at it. */
+  function child() {
+    const listeners: Array<(m: unknown) => void> = [];
+    const sent: unknown[][] = [];
+    const c = {
+      send(...args: unknown[]): boolean {
+        assert.equal(this, c);
+        sent.push(args);
+        return true;
+      },
+      on: (event: string, fn: (m: unknown) => void) => void (event === "internalMessage" && listeners.push(fn)),
+    };
+    return { c, sent, answer: (m: unknown) => listeners.forEach((fn) => fn(m)) };
+  }
+  const handle = (fail = false) => ({
+    closed: 0,
+    close() {
+      this.closed++;
+      if (fail) throw new Error("already closed");
+    },
+  });
+  const newconn = (seq: unknown) => ({ cmd: "NODE_CLUSTER", act: "newconn", key: "k", seq });
+  const fails = (message: string) => () => {
+    throw new Error(message);
+  };
+
+  test("unanswered ones are closed, once; answered ones and everything else are left alone", () => {
+    const { c, sent, answer } = child();
+    const closeAll = trackHandovers(c);
+    const [a, b, bad, other] = [handle(), handle(), handle(true), handle()];
+    const done = (): void => undefined;
+    assert.equal(c.send(newconn(1), a, undefined, done), true);
+    c.send(newconn(2), bad);
+    c.send(newconn(3), b);
+    c.send({ act: "listening", seq: 4 }, other);
+    c.send([[1, 1, "run", []]], undefined, done);
+    answer({ ack: 1, accepted: true });
+    closeAll();
+    closeAll();
+    assert.deepEqual([a.closed, bad.closed, b.closed, other.closed], [0, 1, 1, 0]);
+    // Passed on exactly as they came.
+    assert.deepEqual(sent.map((s) => s.length), [4, 2, 2, 2, 3]);
+    assert.deepEqual([sent[0][1], sent[0][3], sent[4][2]], [a, done, done]);
+  });
+
+  test("a Node version that does this differently cannot break the primary", () => {
+    const send = () => true;
+    const noSend = Object.defineProperty({}, "send", { get: fails("gone") });
+    for (const odd of [undefined, null, 1, "x", {}, { send: 1, on: 2 }, { send }, Object.freeze({ send, on: () => undefined }), { send, on: fails("no such event") }, noSend]) trackHandovers(odd)();
+
+    const { c, sent, answer } = child();
+    const closeAll = trackHandovers(c);
+    const h = handle();
+    const trap = new Proxy({}, { get: fails("trap") });
+    const messages: unknown[] = [undefined, null, 7, "newconn", [], { act: "newconn" }, newconn("1"), newconn(null)];
+    for (const m of messages) c.send(m, h);
+    for (const noHandle of [undefined, null, {}, { close: 1 }]) c.send(newconn(5), noHandle);
+    for (const m of [undefined, null, 7, "ack", { ack: "1" }]) answer(m);
+    c.send(newconn(6), h);
+    answer(trap); // from here on it no longer trusts what it sees
+    c.send(trap, h);
+    closeAll();
+    assert.equal(h.closed, 0);
+    assert.equal(sent.length, messages.length + 6);
+  });
+
+  test("if answers stop coming it turns itself off instead of closing connections that are in use", () => {
+    const { c } = child();
+    const closeAll = trackHandovers(c);
+    const handles = Array.from({ length: 100 }, () => handle());
+    handles.forEach((h, i) => c.send(newconn(i), h));
+    closeAll();
+    assert.equal(count(handles, (h) => h.closed > 0), 0);
+  });
+
+  test("errors of send() still reach the caller", () => {
+    const c: { send(...a: unknown[]): unknown; on(): void } = { send: fails("channel closed"), on: () => undefined };
+    trackHandovers(c);
+    assert.throws(() => c.send(newconn(1), handle()), /channel closed/);
+  });
+});
+
 describe("license", () => {
   const ports = async (): Promise<string[]> => ["--port", String(await freePort()), "--admin-port", String(await freePort())];
 
@@ -350,13 +436,13 @@ describe("license", () => {
     const mcp = ["mcp-http", "--upstream", "http://127.0.0.1:9/mcp"];
     const asked: Array<[string, string[], Record<string, string>]> = [
       [dir, ["start", "--workers", "2"], {}],
+      [dir, ["start", "--workers", "auto"], {}],
       [dir, [...mcp, "--workers", "2"], {}],
       [dir, ["start"], { MONT_WORKERS: "2" }],
       [viaConfig, ["start"], {}],
       [dir, ["start", "--workers", "2"], { MONT_LICENSE_KEY: testLicense("PRO", { expiresAt: Date.now() - 1000 }) }],
       [dir, ["start", "--workers", "2"], { MONT_LICENSE_KEY: "not-a-license" }],
     ];
-    if (os.availableParallelism() > 2) asked.push([dir, ["start", "--workers", "auto"], {}]);
     for (const [where, args, env] of asked) {
       const c = cli(where, [...args, "--data-dir", where, ...(await ports())], env);
       assert.equal(await c.exit, 1, c.output());
@@ -630,6 +716,39 @@ describe("when something breaks", () => {
     assert.deepEqual([...load.ids].filter(([id, s]) => s === 200 && perId.get(id) !== 1), []);
     const v = await verify(g.dbPath);
     assert.deepEqual([v.ok, v.unsealed], [true, 0]);
+  });
+
+  test("workers killed again and again under a stream of new connections: no client is left waiting", async () => {
+    const up = await upstream();
+    const g = await start({ dir: dataDir({ "POST /api/x/*": allow }, { targetUrl: `http://127.0.0.1:${up.port}` }), workers: 3 });
+    let on = true;
+    const seen = { ok: 0, lost: 0, hung: 0 };
+    const clients = times(64, async () => {
+      while (on) {
+        let timer: NodeJS.Timeout | undefined;
+        const r = await Promise.race([g.post("/api/x/a"), new Promise<null>((resolve) => (timer = setTimeout(() => resolve(null), 6000)))]);
+        clearTimeout(timer);
+        if (r === null) seen.hung++;
+        else if (r.status === 200) seen.ok++;
+        else seen.lost++;
+      }
+    });
+    for (let round = 0; round < 6; round++) {
+      await sleep(300);
+      const list = await waitFor(async () => {
+        const i = await g.info();
+        return i.ready === 3 && i.list;
+      }, 20_000, "three workers");
+      process.kill(list[round % 3].pid!, "SIGKILL");
+    }
+    await sleep(300);
+    on = false;
+    await clients;
+    console.log(`      ${seen.ok} answered, ${seen.lost} lost their connection, ${seen.hung} left waiting`);
+    assert.equal(seen.hung, 0);
+    assert.ok(seen.ok > 100);
+    assert.equal(await g.stop(), 0);
+    assert.equal((await verify(g.dbPath)).ok, true);
   });
 
   test("a call held by a worker that dies can never be approved", async () => {

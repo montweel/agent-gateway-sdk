@@ -44,11 +44,11 @@ export function TopBar({
     'flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm font-medium transition'
 
   return (
-    <header className="sticky top-0 z-20 flex h-14 items-center justify-between border-b border-slate-200 bg-white/90 px-8 backdrop-blur-xs">
-      <div className="flex items-center gap-3">
-        <div className="inline-flex items-center gap-2 rounded-full border border-slate-200 bg-slate-50 px-3 py-1 text-xs font-medium text-slate-600">
+    <header className="sticky top-0 z-20 flex h-14 items-center justify-between border-b border-slate-200 bg-white/90 px-4 md:px-8 backdrop-blur-xs">
+      <div className="flex min-w-0 items-center gap-3">
+        <div className="inline-flex min-w-0 items-center gap-2 rounded-full border border-slate-200 bg-slate-50 px-3 py-1 text-xs font-medium text-slate-600">
           <span className={`h-2 w-2 shrink-0 rounded-full ${online ? 'bg-emerald-500' : 'bg-red-500'}`} />
-          <span className="font-mono">
+          <span className="truncate font-mono" title={window.location.host}>
             {window.location.host}
             {online ? '' : ' (offline)'}
           </span>
@@ -57,22 +57,23 @@ export function TopBar({
         {workspaceSlot}
       </div>
 
-      <div className="relative" ref={menuRef}>
+      <div className="relative shrink-0" ref={menuRef}>
         <button
           type="button"
           onClick={() => setOpen((v) => !v)}
           aria-haspopup="menu"
           aria-expanded={open}
+          aria-label={`Account: ${user.username}`}
           className="flex items-center gap-2.5 rounded-lg px-2 py-1.5 transition hover:bg-slate-100"
         >
           <span className="flex h-8 w-8 items-center justify-center rounded-full bg-indigo-600 text-sm font-semibold text-white">
             {user.username.charAt(0).toUpperCase()}
           </span>
-          <span className="max-w-[10rem] truncate text-sm font-medium text-slate-800" title={user.username}>
+          <span className="hidden max-w-[10rem] truncate text-sm font-medium text-slate-800 lg:inline" title={user.username}>
             {user.username}
           </span>
           <span
-            className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold ring-1 ring-inset ${
+            className={`hidden items-center gap-1 rounded-full px-2 py-0.5 md:inline-flex text-[11px] font-semibold ring-1 ring-inset ${
               isAdmin ? 'bg-indigo-50 text-indigo-700 ring-indigo-600/20' : 'bg-slate-50 text-slate-700 ring-slate-600/20'
             }`}
           >

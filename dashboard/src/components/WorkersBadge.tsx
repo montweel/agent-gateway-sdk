@@ -35,18 +35,23 @@ export function WorkersBadge() {
 
   if (!info?.enabled) return null
   const healthy = info.ready === info.workers
+  const label = healthy ? `${info.workers} workers` : `${info.ready} of ${info.workers} workers running`
   const details = info.list
     .map((w) => `Worker ${w.slot}: ${w.state}${w.pid ? `, pid ${w.pid}` : ''}, ${w.restarts} restarts, ${w.auditRows.toLocaleString()} audit rows`)
     .join('\n')
   return (
     <div
-      title={details}
-      className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium ${
+      title={details || label}
+      className={`hidden shrink-0 md:inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border px-3 py-1 text-xs font-medium ${
         healthy ? 'border-slate-200 bg-slate-50 text-slate-600' : 'border-amber-300 bg-amber-50 text-amber-800'
       }`}
     >
       <Cpu className="h-3.5 w-3.5" aria-hidden="true" />
-      {healthy ? `${info.workers} workers` : `${info.ready} of ${info.workers} workers running`}
+      <span className="hidden lg:inline">{label}</span>
+      {/* Narrow windows: just the number, so that the user menu stays on screen. */}
+      <span className="lg:hidden" aria-label={label}>
+        {healthy ? info.workers : `${info.ready}/${info.workers}`}
+      </span>
     </div>
   )
 }

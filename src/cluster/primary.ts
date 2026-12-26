@@ -30,6 +30,7 @@ import { createAdminApp } from "../listeners";
 import type { McpAppOptions } from "../listeners";
 import type { LegacyPost } from "../mcpProxy";
 import type { ClusterInfo, WorkerInfo } from "./info";
+import { trackHandovers } from "./handover";
 import { createPeer } from "./peer";
 import type { Peer } from "./peer";
 import { describeStatement, topicOf } from "./protocol";
@@ -79,31 +80,6 @@ interface Slot {
   member: Member | null;
   /** Crashes in a row, for the restart delay. */
   failures: number;
-}
-
-/**
- * With round-robin scheduling Node accepts connections here and hands them to a worker. If the worker
- * dies before it confirms one, Node (26 and before) never closes it, and the client waits for ever.
- * This remembers unconfirmed connections and returns a function that closes them: clients then see a
- * lost connection at once. Built on what Node sends ("newconn", answered by "ack"); if a future version
- * does it differently, nothing is remembered and nothing changes.
- */
-function trackHandovers(worker: Worker): () => void {
-  const open = new Map<unknown, { close?(): void }>();
-  const child = worker.process as unknown as { send(m: unknown, handle?: unknown, ...rest: unknown[]): boolean; on(e: string, fn: (m: { ack?: number } | null) => void): void };
-  const send = child.send;
-  child.send = function (m, handle, ...rest) {
-    const { act, seq } = (m ?? {}) as { act?: string; seq?: number };
-    if (act === "newconn" && handle) open.set(seq, handle as { close?(): void });
-    return send.call(this, m, handle, ...rest);
-  };
-  child.on("internalMessage", (m) => {
-    if (m?.ack !== undefined) open.delete(m.ack);
-  });
-  return () => {
-    for (const handle of open.values()) handle.close?.();
-    open.clear();
-  };
 }
 
 const pause = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
@@ -254,7 +230,7 @@ export async function startCluster(o: ClusterOptions): Promise<void> {
     const slot = slots[index];
     const worker = cluster.fork();
     const m: Member = { slot: index, worker, peer: undefined as unknown as Peer, ready: false, gone: false, instanceId: null, statements: new Map(), guards: new Map(), openRows: new Set() };
-    const closeHandovers = trackHandovers(worker);
+    const closeHandovers = trackHandovers(worker.process);
     m.peer = createPeer((batch) => {
       if (worker.isConnected()) worker.send(batch, () => undefined); // a failed send ends in "exit"
     }, handlersFor(m));

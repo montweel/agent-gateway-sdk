@@ -27,6 +27,7 @@ const core_1 = require("../core");
 const instance_1 = require("../core/instance");
 const host_1 = require("../host");
 const listeners_1 = require("../listeners");
+const handover_1 = require("./handover");
 const peer_1 = require("./peer");
 const protocol_1 = require("./protocol");
 const workers_1 = require("./workers");
@@ -41,33 +42,6 @@ const MAX_RESTART_DELAY_MS = 30000;
 /** Docker and systemd kill after 10 s or more: be done before that. */
 const WORKER_STOP_MS = 6500;
 const FORCE_EXIT_MS = 9500;
-/**
- * With round-robin scheduling Node accepts connections here and hands them to a worker. If the worker
- * dies before it confirms one, Node (26 and before) never closes it, and the client waits for ever.
- * This remembers unconfirmed connections and returns a function that closes them: clients then see a
- * lost connection at once. Built on what Node sends ("newconn", answered by "ack"); if a future version
- * does it differently, nothing is remembered and nothing changes.
- */
-function trackHandovers(worker) {
-    const open = new Map();
-    const child = worker.process;
-    const send = child.send;
-    child.send = function (m, handle, ...rest) {
-        const { act, seq } = (m ?? {});
-        if (act === "newconn" && handle)
-            open.set(seq, handle);
-        return send.call(this, m, handle, ...rest);
-    };
-    child.on("internalMessage", (m) => {
-        if (m?.ack !== undefined)
-            open.delete(m.ack);
-    });
-    return () => {
-        for (const handle of open.values())
-            handle.close?.();
-        open.clear();
-    };
-}
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 /** Starts the primary's services, the admin console and all workers. Rejects (nothing left running) if any of it fails. */
 async function startCluster(o) {
@@ -219,7 +193,7 @@ async function startCluster(o) {
         const slot = slots[index];
         const worker = cluster_1.default.fork();
         const m = { slot: index, worker, peer: undefined, ready: false, gone: false, instanceId: null, statements: new Map(), guards: new Map(), openRows: new Set() };
-        const closeHandovers = trackHandovers(worker);
+        const closeHandovers = (0, handover_1.trackHandovers)(worker.process);
         m.peer = (0, peer_1.createPeer)((batch) => {
             if (worker.isConnected())
                 worker.send(batch, () => undefined); // a failed send ends in "exit"

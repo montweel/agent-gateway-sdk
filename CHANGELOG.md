@@ -8,6 +8,11 @@
 - **Worker health.** `GET /api/agent-admin/cluster`, gauges in `/metrics`, and an indicator in the dashboard header.
 - **Cluster benchmark.** Run `npm run benchmark:cluster` in a clone of the repository.
 
+### Changed
+
+- **Cheaper audit writes, on every plan.** Audit rows that are waiting go to SQLite as one prepared statement instead of one statement each, and so do the responses recorded on them. They no longer wait behind hash-chain sealing in a shared transaction. Durability, fail-closed behavior, the hash chain and sharing a `logs.db` between processes are unchanged.
+- **The dashboard header fits narrow windows.**
+
 ## v2.3.0
 
 ### Before you upgrade

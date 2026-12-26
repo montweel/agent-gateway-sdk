@@ -4,8 +4,8 @@ import { createConfigStore } from "../core/config";
 import type { LicenseStatus } from "../core/license";
 
 export const MAX_WORKERS = 64;
-/** The primary's one SQLite writer is busy long before more workers than this would help. */
-export const MAX_AUTO_WORKERS = 8;
+/** Most of the gain comes with the first few. More compete with the primary, and often the upstream, for the same cores. */
+export const MAX_AUTO_WORKERS = 4;
 
 export interface WorkerCount {
   count: number;
@@ -15,9 +15,9 @@ export interface WorkerCount {
   source: "--workers" | "MONT_WORKERS" | "config.json" | null;
 }
 
-/** One core stays free for the primary process, which owns SQLite. */
+/** Half of the logical cores, at least 2 and at most 4. More has to be asked for by number. */
 export function autoWorkers(cores: number = os.availableParallelism()): number {
-  return Math.max(1, Math.min(cores - 1, MAX_AUTO_WORKERS));
+  return Math.min(Math.max(2, Math.floor(cores / 2)), MAX_AUTO_WORKERS);
 }
 
 function parse(value: unknown, source: NonNullable<WorkerCount["source"]>): WorkerCount {

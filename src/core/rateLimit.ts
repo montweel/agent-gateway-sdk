@@ -39,9 +39,25 @@ interface Bucket {
   windowStart: number;
 }
 
-export interface Limiters {
-  /** `firstLimited` is true only on the first rejected request of a window (log once, not per request). */
-  checkRateLimit(ip: string, limit: number, scope?: string): { limited: boolean; firstLimited: boolean; retryAfterSec: number };
+export interface RateVerdict {
+  limited: boolean;
+  /** True only on the first rejected request of a window (log once, not per request). */
+  firstLimited: boolean;
+  retryAfterSec: number;
+}
+
+/**
+ * The counters agent traffic needs. In a cluster worker they live in the primary process, so every
+ * worker counts against the same limits, and the answers are promises.
+ */
+export interface SharedLimiters {
+  checkRateLimit(ip: string, limit: number, scope?: string): RateVerdict | Promise<RateVerdict>;
+  checkLoginLockout(key: string, max?: number): { locked: boolean; retryAfterSec: number } | Promise<{ locked: boolean; retryAfterSec: number }>;
+  recordLoginFailure(key: string): void;
+}
+
+export interface Limiters extends SharedLimiters {
+  checkRateLimit(ip: string, limit: number, scope?: string): RateVerdict;
   /** `max` defaults to LOGIN_MAX_FAILURES. */
   checkLoginLockout(key: string, max?: number): { locked: boolean; retryAfterSec: number };
   recordLoginFailure(key: string): void;

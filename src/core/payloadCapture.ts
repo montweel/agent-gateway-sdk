@@ -1,6 +1,7 @@
 import type { Response } from "express";
 import type { GatewayContext } from "./context";
 import type { GatewayConfig } from "./types";
+import { RECORD_RESPONSE_SQL } from "./bulkWrites";
 import { retryBusy } from "./db";
 import { MAX_END_USER_LENGTH, MAX_RESPONSE_CAPTURE_BYTES, SSO_SECRET_HEADER } from "./constants";
 import { safeEqualStrings } from "./crypto";
@@ -111,7 +112,7 @@ export function formatResponse(ctx: GatewayContext, c: CapturedResponse): string
 async function store(ctx: GatewayContext, logId: number, payload: string): Promise<void> {
   try {
     const r = await retryBusy(
-      () => ctx.db.run("UPDATE agent_logs SET response_payload = ?, response_pending = NULL WHERE id = ? AND row_hash IS NULL", [payload, logId]),
+      () => ctx.db.run(RECORD_RESPONSE_SQL, [payload, logId]),
       STORE_RETRY_MS
     );
     if (r.changes === 0) console.warn(`Audit row #${logId} was sealed before its response arrived; the response was not recorded.`);

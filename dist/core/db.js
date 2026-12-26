@@ -8,6 +8,7 @@ exports.retryBusy = retryBusy;
 exports.createDatabase = createDatabase;
 const fs_1 = __importDefault(require("fs"));
 const sqlite3_1 = __importDefault(require("sqlite3"));
+const bulkWrites_1 = require("./bulkWrites");
 const constants_1 = require("./constants");
 const CREATE_AGENT_LOGS_SQL = `
   CREATE TABLE agent_logs (
@@ -331,27 +332,61 @@ function createDatabase(dbPath) {
         }
     }
     async function writeGroup(group) {
+        const { bulks, rest } = (0, bulkWrites_1.bulkOf)(group);
+        for (const b of bulks)
+            await writeBulk(b);
+        if (rest.length === 1)
+            await writeOne(rest[0]);
+        else if (rest.length > 1)
+            await writeTransaction(rest);
+    }
+    async function writeBulk(b) {
+        let rows;
         try {
-            await retryBusy(() => runOnce("BEGIN IMMEDIATE"), group[0].deadline - Date.now());
+            rows = await retryBusy(() => reused(b.sql, [b.json]), b.writes[0].deadline - Date.now());
         }
         catch (err) {
-            await finalized();
-            // The oldest write is out of time. The others keep their place in line.
-            const now = Date.now();
-            const expired = (w) => !(0, exports.isBusy)(err) || w.deadline <= now;
-            waiting = [...group.filter((w) => !expired(w)), ...waiting];
-            for (const w of group)
-                if (expired(w))
+            if ((0, exports.isBusy)(err))
+                requeue(b.writes, err);
+            else
+                await writeTransaction(b.writes); // nothing was written: find out which one is to blame
+            return;
+        }
+        try {
+            const results = b.results(rows);
+            b.writes.forEach((w, i) => w.resolve(results[i]));
+        }
+        catch (err) {
+            for (const w of b.writes)
+                w.reject(err); // committed, so never write it again
+        }
+    }
+    /** Out of time while another process held the lock. The writes that still have some keep their place in line. */
+    function requeue(group, err) {
+        const now = Date.now();
+        waiting = [...group.filter((w) => w.deadline > now), ...waiting];
+        for (const w of group)
+            if (w.deadline <= now)
+                w.reject(err);
+    }
+    async function writeTransaction(group) {
+        try {
+            await retryBusy(() => reused("BEGIN IMMEDIATE"), group[0].deadline - Date.now());
+        }
+        catch (err) {
+            if ((0, exports.isBusy)(err))
+                requeue(group, err);
+            else
+                for (const w of group)
                     w.reject(err);
             return;
         }
         // One failing (a constraint, say) undoes only itself.
         const results = await Promise.allSettled(group.map((w) => runOnce(w.sql, w.params)));
         try {
-            await runOnce("COMMIT");
+            await reused("COMMIT");
         }
         catch (err) {
-            await finalized();
             await runOnce("ROLLBACK").catch(() => undefined); // SQLite may have done it already
             for (const w of group)
                 w.reject(err);
@@ -359,6 +394,32 @@ function createDatabase(dbPath) {
         }
         results.forEach((r, i) => (r.status === "fulfilled" ? group[i].resolve(r.value) : group[i].reject(r.reason)));
     }
+    /**
+     * The few statements that run for every group are prepared once. Only the writer uses them, one call
+     * at a time each. One that fails is finalized before this rejects, so it cannot stay active.
+     */
+    const statements = new Map();
+    async function reused(sql, params = []) {
+        let s = statements.get(sql);
+        if (!s) {
+            s = await new Promise((resolve, reject) => {
+                const made = db.prepare(sql, (err) => (err ? reject(err) : resolve(made)));
+            });
+            statements.set(sql, s);
+        }
+        const statement = s;
+        try {
+            return await new Promise((resolve, reject) => {
+                statement.all(params, (err, rows) => (err ? reject(err) : resolve(rows)));
+            });
+        }
+        catch (err) {
+            statements.delete(sql);
+            await finalize(statement);
+            throw err;
+        }
+    }
+    const finalize = (s) => new Promise((r) => s.finalize(() => r()));
     const all = (sql, params) => whenOpen(() => allOnce(sql, params));
     /**
      * Not sqlite3's own get(): that stops at the first row and leaves the read open until the main
@@ -537,6 +598,8 @@ function createDatabase(dbPath) {
                 return;
             while (writing)
                 await writing; // writes still in line
+            await Promise.all([...statements.values()].map(finalize)); // SQLite does not close while one is open
+            statements.clear();
             await new Promise((resolve, reject) => {
                 db.close((err) => (err ? reject(err) : resolve()));
             });

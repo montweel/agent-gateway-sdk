@@ -13,6 +13,7 @@ exports.httpServerId = httpServerId;
 exports.validServerId = validServerId;
 exports.findingsOf = findingsOf;
 exports.derive = derive;
+exports.readPin = readPin;
 exports.getPin = getPin;
 exports.listPins = listPins;
 exports.approvePin = approvePin;
@@ -154,6 +155,12 @@ function derive(row, cfg) {
     const flagged = shadow !== null || sanitize || row.pending_hash !== null || (!accepted && items.length > 0);
     return { block, shadow, sanitize, status: block ? "quarantined" : flagged ? "flagged" : "approved" };
 }
+async function readPin(db, serverId, toolName) {
+    const row = await getPin(db, serverId, toolName);
+    if (row)
+        return { row, count: 0 };
+    return { row, count: (await db.get("SELECT COUNT(*) AS n FROM tool_schema_pins WHERE server_id = ?", [serverId]))?.n ?? 0 };
+}
 const MUTABLE = ["schema_hash", "raw_descriptor", "status", "updated_at", "pending_hash", "pending_descriptor", "observed_hash", "findings", "approved_by"];
 /** Writes `next` only if the row still is what we read (other processes share the table). */
 async function replaceRow(db, prev, next) {
@@ -219,7 +226,7 @@ async function approvePin(deps, serverId, toolName, hash, actor, approvedBy) {
     }
     return { ok: true, row: next };
 }
-function createToolPins(ctx) {
+function createToolPins(ctx, read = (serverId, toolName) => readPin(ctx.db, serverId, toolName)) {
     const audit = (0, pendingQueue_1.createAudit)(ctx);
     const timed = (p, label) => (0, utils_1.withTimeout)(p, ctx.dbTimeoutMs, label);
     // Lists of one server are processed one after the other, so a first sight is recorded once.
@@ -479,12 +486,10 @@ function createToolPins(ctx) {
         },
         async forCall(serverId, toolName) {
             const cfg = ctx.config.load().mcpSecurity;
-            const row = serverId === null ? undefined : await timed(getPin(ctx.db, serverId, toolName), "tool pin lookup");
+            const { row, count } = serverId === null ? { row: undefined, count: 0 } : await timed(read(serverId, toolName), "tool pin lookup");
             if (!row) {
                 // Beyond the limit nothing is recorded, so "never listed" proves nothing: refuse.
-                const full = serverId !== null &&
-                    ((await timed(ctx.db.get("SELECT COUNT(*) AS n FROM tool_schema_pins WHERE server_id = ?", [serverId]), "tool pin count"))?.n ?? 0) >= MAX_PINS_PER_SERVER;
-                if (full)
+                if (count >= MAX_PINS_PER_SERVER)
                     return { hash: null, block: { kind: "untrusted", reason: `the server lists more than ${MAX_PINS_PER_SERVER} tools and this one is not pinned` }, shadow: null };
                 const block = cfg.rugPull.trustOnFirstUse
                     ? null

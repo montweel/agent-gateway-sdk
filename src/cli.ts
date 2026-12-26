@@ -17,14 +17,19 @@
 import path from "path";
 import fs from "fs";
 import { parseArgs } from "util";
-import type { NextFunction, Request, Response } from "express";
 import type { Server } from "http";
 import { createAgentGateway, readPersistedListenPort } from "./gateway";
+import type { AgentGatewayOptions } from "./gateway";
 import { createConfigStore } from "./core/config";
-import { parseTargetUrl, sendCaughtError, sendError } from "./core/utils";
-import { createBaseApp, installShutdown, listen, mountAdmin } from "./host";
+import { parseTargetUrl } from "./core/utils";
+import { installShutdown, listen } from "./host";
+import { createAdminApp, createMcpApp, createProxyApp } from "./listeners";
+import type { McpAppOptions } from "./listeners";
 import { toolsCommand } from "./toolsCli";
-import { DEFAULT_APPROVAL_WAIT_MS, createMcpHttpProxy, startMcpStdioProxy } from "./mcpProxy";
+import { DEFAULT_APPROVAL_WAIT_MS, startMcpStdioProxy } from "./mcpProxy";
+import { MAX_AUTO_WORKERS, MAX_WORKERS, requestedWorkers, stdioWorkers } from "./cluster/workers";
+import type { WorkerCount } from "./cluster/workers";
+import { startCluster } from "./cluster/primary";
 
 const DEFAULT_PROXY_PORT = 8080;
 const DEFAULT_ADMIN_PORT = 3000;
@@ -57,6 +62,12 @@ Policy mode (start, mcp-http and mcp-stdio):
                        forward the request. Default-deny and rule blocks are BYPASSED. Lockdown,
                        approval-only mode, blocked callers and agent keys are still enforced.
   MONT_MODE            "monitor" or "enforce" (overrides "mode" in config.json; --monitor wins)
+
+Multi-core cluster mode (start and mcp-http; Pro and Agency):
+  --workers <n|auto>   worker processes that serve agents on the same port (default 1, at most ${MAX_WORKERS}).
+                       "auto" = half of the CPU cores, from 2 to ${MAX_AUTO_WORKERS} (1 on a single core).
+                       With 2 or more, one more process owns logs.db, approvals and the admin console.
+  MONT_WORKERS         the same, as an environment variable (or "workers" in config.json; the flag wins)
 
 Options for mcp-http:
   --upstream <url>     the real MCP endpoint, e.g. http://127.0.0.1:9000/mcp
@@ -119,6 +130,7 @@ async function start(argv: string[]): Promise<void> {
       "admin-host": { type: "string" },
       "data-dir": { type: "string" },
       monitor: { type: "boolean" },
+      workers: { type: "string" },
     },
     strict: true,
   });
@@ -147,33 +159,8 @@ async function start(argv: string[]): Promise<void> {
     console.log(`Upstream target set to ${parsed.url}${values.target === undefined ? " (from UPSTREAM_URL)" : ""}`);
   }
 
-  const gateway = createAgentGateway({ port: proxyPort, rulesPath, configPath, dbPath, adminPort, adminHost, ...monitorOption(values.monitor) });
-  await gateway.ready;
-
-  // ---- Public proxy listener ----
-  const proxy = createBaseApp();
-  proxy.use(gateway.discoveryRouter);
-  proxy.use(gateway.approvalCallbackRouter);
-  proxy.use("/api", gateway.agentGateway);
-  // Reached only when a request was ALLOWED but no upstream is configured: refuse, never pretend.
-  proxy.use("/api", (_req: Request, res: Response) => {
-    sendError(res, 503, "Service Unavailable", "No upstream target is configured. Set one in the admin console (Gateway Setup tab).");
-  });
-  proxy.use((_req: Request, res: Response) => {
-    sendError(res, 404, "Not Found", "Only /api/* is served by this gateway.");
-  });
-  proxy.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => sendCaughtError(res, err));
-
-  // ---- Admin listener ----
-  const admin = createBaseApp();
-  mountAdmin(admin, gateway, process.env.NODE_ENV === "production");
-  admin.get("/", (_req: Request, res: Response) => res.redirect("/agent-admin/"));
-  admin.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => sendCaughtError(res, err));
-
-  const servers: Server[] = [
-    await listen(proxy, proxyPort, proxyHost, "Mont gateway proxy"),
-    await listen(admin, adminPort, adminHost, "Mont admin console"),
-  ];
+  const options: AgentGatewayOptions = { port: proxyPort, rulesPath, configPath, dbPath, adminPort, adminHost, ...monitorOption(values.monitor) };
+  await serve({ options, host: proxyHost, adminPort, adminHost, workers: requestedWorkers(values.workers, configPath) });
 
   console.log("");
   console.log(`  Agents call:     http://${proxyHost}:${proxyPort}/api/...`);
@@ -181,7 +168,22 @@ async function start(argv: string[]): Promise<void> {
   console.log(`  Data folder:     ${dataDir}`);
   console.log("  By using this SDK you agree to TERMS.md (see https://montweel.com).");
   console.log("");
+}
 
+/** Starts the agent-facing listener and the admin console, in this process or as a cluster. */
+async function serve(o: { options: AgentGatewayOptions; host: string; adminPort: number; adminHost: string; workers: WorkerCount; mcp?: McpAppOptions }): Promise<void> {
+  const label = o.mcp ? "Mont MCP proxy" : "Mont gateway proxy";
+  if (o.workers.count > 1) {
+    await startCluster({ ...o, label });
+    return;
+  }
+  if (o.workers.auto) console.log("Workers: auto = 1 on this machine (a single CPU core): one process, no cluster.");
+  const gateway = createAgentGateway(o.options);
+  await gateway.ready;
+  const servers: Server[] = [
+    await listen(o.mcp ? createMcpApp(gateway, o.mcp) : createProxyApp(gateway), o.options.port!, o.host, label),
+    await listen(createAdminApp(gateway), o.adminPort, o.adminHost, "Mont admin console"),
+  ];
   installShutdown(servers, gateway);
 }
 
@@ -218,6 +220,7 @@ async function mcpHttp(argv: string[]): Promise<void> {
       workspace: { type: "string" },
       "server-id": { type: "string" },
       monitor: { type: "boolean" },
+      workers: { type: "string" },
     },
     strict: true,
   });
@@ -233,22 +236,14 @@ async function mcpHttp(argv: string[]): Promise<void> {
   if (!mountPath.startsWith("/")) throw new Error("--path must start with /.");
 
   const { dataDir, rulesPath, configPath, dbPath } = dataPaths(values["data-dir"]);
-  const gateway = createAgentGateway({ port, rulesPath, configPath, dbPath, adminPort, adminHost, ...monitorOption(values.monitor) });
-  await gateway.ready;
-
-  const app = createBaseApp();
-  app.use(gateway.approvalCallbackRouter);
-  const mcpRouter = createMcpHttpProxy(gateway, { upstreamUrl: upstream.toString(), approvalWaitMs: waitMs(values["wait-seconds"]), workspace: values.workspace, serverId: values["server-id"] });
-  app.use(mountPath, mcpRouter);
-  // Path-prefix workspace routing: http://<host>:<port>/w/<slug><path>
-  app.use(`/w/:slug${mountPath}`, mcpRouter);
-  app.use((_req: Request, res: Response) => sendError(res, 404, "Not Found", `The MCP endpoint is ${mountPath} (or /w/<workspace>${mountPath}).`));
-
-  const admin = createBaseApp();
-  mountAdmin(admin, gateway, process.env.NODE_ENV === "production");
-  admin.get("/", (_req: Request, res: Response) => res.redirect("/agent-admin/"));
-
-  const servers: Server[] = [await listen(app, port, host, "Mont MCP proxy"), await listen(admin, adminPort, adminHost, "Mont admin console")];
+  await serve({
+    options: { port, rulesPath, configPath, dbPath, adminPort, adminHost, ...monitorOption(values.monitor) },
+    host,
+    adminPort,
+    adminHost,
+    workers: requestedWorkers(values.workers, configPath),
+    mcp: { mountPath, upstreamUrl: upstream.toString(), approvalWaitMs: waitMs(values["wait-seconds"]), workspace: values.workspace, serverId: values["server-id"] },
+  });
   console.log("");
   console.log(`  MCP clients connect to: http://${host}:${port}${mountPath}   (legacy SSE clients: ${mountPath}/sse)`);
   console.log(`  Per client workspace:   http://${host}:${port}/w/<slug>${mountPath}`);
@@ -257,7 +252,6 @@ async function mcpHttp(argv: string[]): Promise<void> {
   console.log(`  Data folder:            ${dataDir}`);
   console.log('  Allow tools with rules like "MCP /api/mcp/tools/search_orders" (unlisted tools are blocked).');
   console.log("");
-  installShutdown(servers, gateway);
 }
 
 async function mcpStdio(argv: string[]): Promise<void> {
@@ -278,12 +272,14 @@ async function mcpStdio(argv: string[]): Promise<void> {
       workspace: { type: "string" },
       "server-id": { type: "string" },
       monitor: { type: "boolean" },
+      workers: { type: "string" },
     },
     strict: true,
   });
   const [command, ...args] = argv.slice(sep + 1);
 
   const { rulesPath, configPath, dbPath } = dataPaths(values["data-dir"]);
+  stdioWorkers(values.workers, configPath);
   const adminPort = parsePort(values["admin-port"], "--admin-port") ?? parsePort(process.env.ADMIN_PORT, "ADMIN_PORT") ?? DEFAULT_ADMIN_PORT;
   const adminHost = values["admin-host"] ?? process.env.ADMIN_HOST ?? "127.0.0.1";
   const gateway = createAgentGateway({ port: adminPort, rulesPath, configPath, dbPath, adminPort, adminHost, ...monitorOption(values.monitor) });
@@ -291,11 +287,8 @@ async function mcpStdio(argv: string[]): Promise<void> {
 
   const servers: Server[] = [];
   if (!values["no-admin"]) {
-    const admin = createBaseApp();
-    mountAdmin(admin, gateway, process.env.NODE_ENV === "production");
-    admin.get("/", (_req: Request, res: Response) => res.redirect("/agent-admin/"));
     try {
-      servers.push(await listen(admin, adminPort, adminHost, "Mont admin console"));
+      servers.push(await listen(createAdminApp(gateway), adminPort, adminHost, "Mont admin console"));
     } catch (err) {
       // Another session already serves the console for this data folder; approvals still work
       // from there (and from Telegram / Slack), because they go through the shared database.

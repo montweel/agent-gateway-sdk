@@ -11,15 +11,16 @@
 # Everything that must survive a restart (logs.db + WAL, rules.json, config.json, mont-state.json)
 # lives in the /data volume.
 #
-# Base image: Debian bookworm-slim (glibc). The `sqlite3` driver is a native addon; glibc prebuilt
+# Base image: Debian trixie-slim (glibc 2.41). The `sqlite3` driver is a native addon; glibc prebuilt
 # binaries are the best-supported path, so this avoids musl/Alpine surprises on amd64 and arm64.
+# Not bookworm: its glibc 2.36 is too old for the prebuilt sqlite3 6 addon, which needs 2.38.
 
 # ---------------------------------------------------------------------------
 # 1. build: compile the gateway (tsc) and the React dashboard (vite).
 #    Output is plain JS/HTML, so it runs once on the build machine's own CPU even for
 #    multi-arch images (no slow QEMU emulation for this stage).
 # ---------------------------------------------------------------------------
-FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS build
+FROM --platform=$BUILDPLATFORM node:22-trixie-slim AS build
 WORKDIR /app
 
 COPY package.json package-lock.json ./
@@ -36,9 +37,9 @@ RUN npm run build:all
 
 # ---------------------------------------------------------------------------
 # 2. deps: production dependencies for the TARGET platform (sqlite3 native addon).
-#    The full bookworm image already has python3/make/g++ in case no prebuilt binary matches.
+#    The full trixie image already has python3/make/g++ in case no prebuilt binary matches.
 # ---------------------------------------------------------------------------
-FROM node:22-bookworm AS deps
+FROM node:22-trixie AS deps
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund && npm cache clean --force
@@ -46,7 +47,7 @@ RUN npm ci --omit=dev --no-audit --no-fund && npm cache clean --force
 # ---------------------------------------------------------------------------
 # 3. runtime: production files only, non-root, data on a volume.
 # ---------------------------------------------------------------------------
-FROM node:22-bookworm-slim AS runtime
+FROM node:22-trixie-slim AS runtime
 
 LABEL org.opencontainers.image.title="Mont Agent Gateway" \
       org.opencontainers.image.description="Access control, approvals and audit trail for AI agents calling your APIs and MCP tools." \
@@ -70,6 +71,8 @@ ENV NODE_ENV=production \
 # Application files stay root-owned (read-only for the app user).
 WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
+# An addon that does not load on this base image must fail the build, not the first start.
+RUN ["node", "-e", "require('sqlite3')"]
 COPY --from=build /app/dist ./dist
 COPY --from=build /app/dashboard/dist ./dashboard/dist
 COPY package.json README.md TERMS.md ./

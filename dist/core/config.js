@@ -227,7 +227,7 @@ function parseRedaction(value, base = constants_1.DEFAULT_CONFIG.redaction) {
 }
 const newSecret = () => (0, crypto_1.randomHex)(32);
 const validSecret = (v) => typeof v === "string" && v.length >= 32;
-function createConfigStore(configPath, options) {
+function createConfigStore(configPath, options, follower) {
     // Redaction must not switch itself off because somebody left a comma in config.json: while the file
     // cannot be read, the last good settings stay in force (at startup: on, with the defaults).
     let lastRedaction;
@@ -260,7 +260,7 @@ function createConfigStore(configPath, options) {
             console.error("Could not parse config.json:", err);
             return { raw: {}, parseError: true, redaction: redactionFallback() };
         }
-    });
+    }, follower?.recheckMs);
     // Used only if the generated secret cannot be written to disk.
     let memorySecret;
     function persist(merged) {
@@ -275,7 +275,7 @@ function createConfigStore(configPath, options) {
             // SSO trust was switched on without a secret (or the file was edited by
             // hand): create one now so the headers are never trusted unauthenticated.
             secret = memorySecret ?? newSecret();
-            if (!parseError) {
+            if (!parseError && !follower) {
                 try {
                     persist({ ...raw, ssoSharedSecret: secret });
                     memorySecret = undefined;
@@ -341,6 +341,8 @@ function createConfigStore(configPath, options) {
         const { raw, parseError } = cache.get();
         if (validKey(raw.replayEncryptionKey))
             return raw.replayEncryptionKey;
+        if (follower)
+            return follower.replayEncryptionKey;
         if (memoryReplayKey)
             return memoryReplayKey;
         const key = newSecret(); // 32 random bytes as hex
@@ -375,5 +377,13 @@ function createConfigStore(configPath, options) {
             configCorrupted: parseError,
         };
     }
-    return { load, save, rotateSsoSharedSecret, replayEncryptionKey, resolveStaticTokens };
+    return {
+        load,
+        save,
+        rotateSsoSharedSecret,
+        replayEncryptionKey,
+        resolveStaticTokens,
+        workersSetting: () => cache.get().raw.workers,
+        invalidate: () => cache.invalidate(),
+    };
 }

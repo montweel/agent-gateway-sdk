@@ -11,12 +11,20 @@ export interface FileCache<T> {
  * In-memory cache for a small JSON file. A stat() per call is far cheaper than
  * reading and parsing on every request, and edits made by hand still apply live.
  * `parse` receives the file text, or null when the file does not exist.
+ * `recheckMs`: trust the cached value for that long without a stat(). Cluster workers use it, because
+ * the primary watches the files and tells them to invalidate().
  */
-export function createFileCache<T>(filePath: string, parse: (text: string | null) => T): FileCache<T> {
+export function createFileCache<T>(filePath: string, parse: (text: string | null) => T, recheckMs = 0): FileCache<T> {
   let cached: { mtimeMs: number; size: number; value: T } | undefined;
+  let checkedAt = 0;
 
   return {
     get() {
+      if (recheckMs > 0) {
+        const now = Date.now();
+        if (cached && now - checkedAt < recheckMs) return cached.value;
+        checkedAt = now;
+      }
       let mtimeMs = -1;
       let size = -1;
       try {

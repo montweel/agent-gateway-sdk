@@ -628,7 +628,7 @@ function createMcpHttpProxy(gateway, opts) {
             res.status(503).json({ error: "Service Unavailable", message: "Too many open MCP SSE sessions." });
             return;
         }
-        const id = crypto_1.default.randomUUID();
+        const id = `${opts.sessionRelay ? `${opts.sessionRelay.tag}.` : ""}${crypto_1.default.randomUUID()}`;
         res.status(200);
         res.setHeader("content-type", "text/event-stream");
         res.setHeader("cache-control", "no-cache, no-transform");
@@ -657,9 +657,12 @@ function createMcpHttpProxy(gateway, opts) {
     });
     router.post("/messages", (req, res) => {
         const sessionId = typeof req.query.sessionId === "string" ? req.query.sessionId : "";
-        const s = sessions.get(sessionId);
-        if (!s) {
-            res.status(404).json({ error: "Not Found", message: "Unknown or closed MCP session. Reconnect to GET /sse." });
+        const relay = opts.sessionRelay;
+        const tag = sessionId.split(".")[0];
+        const elsewhere = relay !== undefined && !sessions.has(sessionId) && /^\d+\./.test(sessionId) && tag !== relay.tag;
+        const unknown = () => void res.status(404).json({ error: "Not Found", message: "Unknown or closed MCP session. Reconnect to GET /sse." });
+        if (!sessions.has(sessionId) && !elsewhere) {
+            unknown();
             return;
         }
         parse(req, res, (parseErr) => {
@@ -676,66 +679,98 @@ function createMcpHttpProxy(gateway, opts) {
                 res.status(400).json({ error: "Bad Request", message: "Invalid JSON-RPC message." });
                 return;
             }
-            // Accepted: the answer (if any) arrives on the event stream.
-            res.status(202).send("Accepted");
-            const msg = body;
-            const postWorkspace = workspaceOf(req, undefined);
-            const caller = {
-                ip: s.ip,
-                userAgent: req.get("user-agent") ?? s.userAgent,
-                agentKey: agentKeyOf(req) ?? s.agentKey,
+            const post = {
+                sessionId,
+                body,
+                headers: [...upstreamHeaders(req)],
+                userAgent: req.get("user-agent") ?? null,
+                agentKey: agentKeyOf(req),
                 reason: (0, justification_1.justificationFromHeaders)((name) => req.get(name)),
-                workspace: postWorkspace ?? s.workspace,
-                serverId,
+                workspace: workspaceOf(req, undefined),
             };
-            const makeHeaders = () => {
-                const h = upstreamHeaders(req);
-                h.delete("mcp-session-id");
-                if (s.upstreamSessionId)
-                    h.set("mcp-session-id", s.upstreamSessionId);
-                return h;
-            };
-            const deliver = (reply, requestId) => {
-                const sid = headerOf(reply, "mcp-session-id");
-                if (sid && !s.upstreamSessionId)
-                    s.upstreamSessionId = sid;
-                const messages = messagesOf(headerOf(reply, "content-type"), reply.payload);
-                if (messages.length === 0 && reply.status >= 400 && requestId !== undefined) {
-                    writeEvent(s, "message", JSON.stringify(rpcError(requestId, -32603, `The MCP server answered HTTP ${reply.status}.`)));
-                    return;
-                }
-                for (const m of messages)
-                    writeEvent(s, "message", JSON.stringify(m));
-            };
-            void (async () => {
-                try {
-                    if (!Array.isArray(body) && isToolsCall(msg)) {
-                        if (msg.id === undefined)
-                            return; // a tool call as a notification can never be answered
-                        const out = await handleToolCall(msg, caller, makeHeaders, s.closed.signal);
-                        if ("message" in out)
-                            writeEvent(s, "message", JSON.stringify(out.message));
-                        else
-                            deliver(out.reply, msg.id);
-                        return;
-                    }
-                    const reply = await checkReplyLists(gateway.mcp, { serverId, caller, workspace: caller.workspace }, await post(makeHeaders(), body, s.closed.signal));
-                    deliver(reply, Array.isArray(body) ? undefined : msg.id);
-                    // After initialization, relay server-initiated notifications too.
-                    if (!Array.isArray(body) && msg.method === "notifications/initialized")
-                        startUpstreamStream(s, makeHeaders());
-                }
-                catch (err) {
-                    if (s.closed.signal.aborted)
-                        return;
-                    console.error("[mcp-proxy] legacy SSE upstream error:", err);
-                    if (!Array.isArray(body) && msg.id !== undefined) {
-                        writeEvent(s, "message", JSON.stringify(rpcError(msg.id ?? null, -32603, (0, proxy_1.isTimeoutError)(err) ? "The MCP server did not respond in time." : "Could not reach the MCP server.")));
-                    }
-                }
-            })();
+            // Accepted: the answer (if any) arrives on the event stream.
+            const accepted = () => void res.status(202).send("Accepted");
+            if (elsewhere) {
+                relay.forward(post, tag).then((ok) => (ok ? accepted() : unknown()), (err) => {
+                    console.error("[mcp-proxy] FAIL-CLOSED (session relay):", err);
+                    res.status(503).json({ error: "Service Unavailable", message: "The gateway could not reach this MCP session. Retry shortly." });
+                });
+                return;
+            }
+            const s = sessions.get(sessionId);
+            if (!s) {
+                unknown(); // closed while the body was being read
+                return;
+            }
+            accepted();
+            handleLegacyPost(s, post);
         });
     });
+    opts.sessionRelay?.onPost((post) => {
+        const s = sessions.get(post.sessionId);
+        if (s)
+            handleLegacyPost(s, post);
+        return s !== undefined;
+    });
+    /** Runs one message of a legacy client. Its answer goes out on the session's event stream. */
+    function handleLegacyPost(s, sent) {
+        const { body } = sent;
+        const msg = body;
+        const caller = {
+            ip: s.ip,
+            userAgent: sent.userAgent ?? s.userAgent,
+            agentKey: sent.agentKey ?? s.agentKey,
+            reason: sent.reason,
+            workspace: sent.workspace ?? s.workspace,
+            serverId,
+        };
+        const makeHeaders = () => {
+            const h = new Headers(sent.headers);
+            h.delete("mcp-session-id");
+            if (s.upstreamSessionId)
+                h.set("mcp-session-id", s.upstreamSessionId);
+            return h;
+        };
+        const deliver = (reply, requestId) => {
+            const sid = headerOf(reply, "mcp-session-id");
+            if (sid && !s.upstreamSessionId)
+                s.upstreamSessionId = sid;
+            const messages = messagesOf(headerOf(reply, "content-type"), reply.payload);
+            if (messages.length === 0 && reply.status >= 400 && requestId !== undefined) {
+                writeEvent(s, "message", JSON.stringify(rpcError(requestId, -32603, `The MCP server answered HTTP ${reply.status}.`)));
+                return;
+            }
+            for (const m of messages)
+                writeEvent(s, "message", JSON.stringify(m));
+        };
+        void (async () => {
+            try {
+                if (!Array.isArray(body) && isToolsCall(msg)) {
+                    if (msg.id === undefined)
+                        return; // a tool call as a notification can never be answered
+                    const out = await handleToolCall(msg, caller, makeHeaders, s.closed.signal);
+                    if ("message" in out)
+                        writeEvent(s, "message", JSON.stringify(out.message));
+                    else
+                        deliver(out.reply, msg.id);
+                    return;
+                }
+                const reply = await checkReplyLists(gateway.mcp, { serverId, caller, workspace: caller.workspace }, await post(makeHeaders(), body, s.closed.signal));
+                deliver(reply, Array.isArray(body) ? undefined : msg.id);
+                // After initialization, relay server-initiated notifications too.
+                if (!Array.isArray(body) && msg.method === "notifications/initialized")
+                    startUpstreamStream(s, makeHeaders());
+            }
+            catch (err) {
+                if (s.closed.signal.aborted)
+                    return;
+                console.error("[mcp-proxy] legacy SSE upstream error:", err);
+                if (!Array.isArray(body) && msg.id !== undefined) {
+                    writeEvent(s, "message", JSON.stringify(rpcError(msg.id ?? null, -32603, (0, proxy_1.isTimeoutError)(err) ? "The MCP server did not respond in time." : "Could not reach the MCP server.")));
+                }
+            }
+        })();
+    }
     // Server -> client stream (GET) and session termination (DELETE). Passed through, except that tool
     // lists on an event stream are checked: a server can replay a tools/list reply there (resumability).
     const passthrough = (method) => async (req, res) => {

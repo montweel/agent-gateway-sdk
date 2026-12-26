@@ -26,6 +26,7 @@ services:
       # Uncomment as needed (do not leave them set to empty strings):
       # UPSTREAM_URL: "http://shop-api:4000"  # API to protect; applied on every start (overrides the console value)
       # MONT_LICENSE_KEY: "MONT-V2...."      # Pro / Agency license
+      # MONT_WORKERS: "auto"                 # multi-core cluster mode (Pro / Agency)
       # SETUP_TOKEN: "choose-a-long-random-setup-key"
       # ADMIN_TOKEN: "static-token-for-ci-scripts"
       # TRUST_PROXY: "true"                  # behind exactly one reverse proxy

@@ -112,6 +112,8 @@ export interface McpWaiter {
   /** Undo reserve() when the DB claim lost a race. */
   unreserve(): void;
   onDecision(decision: "APPROVE" | "REJECT", override?: ExecuteOverride): Promise<{ ok: boolean; preview: string }>;
+  /** Look in SQLite now for a decision made by another process, instead of at the next poll. */
+  look(): void;
 }
 
 export interface McpGuard {
@@ -196,9 +198,10 @@ export function createMcpGuard(ctx: GatewayContext): McpGuard {
 
       // Rate limit (per caller, per rule when the rule sets one).
       const custom = typeof entry?.rule.rateLimit === "number" && entry.rule.rateLimit > 0 ? entry.rule.rateLimit : null;
-      const rate = custom
-        ? ctx.limiters.checkRateLimit(req.caller.ip, custom, scopedRuleKey(wsId, entry!.key))
-        : ctx.limiters.checkRateLimit(req.caller.ip, config.rateLimitPerMinute);
+      const counted = custom
+        ? ctx.shared.checkRateLimit(req.caller.ip, custom, scopedRuleKey(wsId, entry!.key))
+        : ctx.shared.checkRateLimit(req.caller.ip, config.rateLimitPerMinute);
+      const rate = counted instanceof Promise ? await timed(counted, "rate limit") : counted;
       const monitored = ctx.policyMode.forRule(entry?.rule) === "monitor";
       const floor = (): PolicyDecision | null => (monitored ? emergencyFloor(ctx, MCP_RULE_METHOD, "mcp", workspace) : null);
       const limited = (who: Caller): GuardResult => {
@@ -486,7 +489,7 @@ export function createMcpGuard(ctx: GatewayContext): McpGuard {
 
       // Decisions taken by another process (or by direct DB updates such as revoke) arrive via SQLite.
       let polling = false;
-      poll = setInterval(() => {
+      const look = (): void => {
         if (polling || settled || decided) return;
         polling = true;
         ctx.db
@@ -496,7 +499,8 @@ export function createMcpGuard(ctx: GatewayContext): McpGuard {
           .finally(() => {
             polling = false;
           });
-      }, 750);
+      };
+      poll = setInterval(look, 750);
       poll.unref();
 
       // Same-process decisions take the fast path and get the result back synchronously.
@@ -524,6 +528,7 @@ export function createMcpGuard(ctx: GatewayContext): McpGuard {
           }
           return run(override);
         },
+        look,
       });
     });
   }

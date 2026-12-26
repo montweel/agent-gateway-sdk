@@ -17,6 +17,16 @@ export interface ConfigStore {
         viewerToken: string | undefined;
         configCorrupted: boolean;
     };
+    /** "workers" as written in config.json (see cluster/workers.ts), or undefined. */
+    workersSetting(): unknown;
+    /** Look at the file again on the next load() (it only matters for a cluster worker's store). */
+    invalidate(): void;
+}
+/** A cluster worker's store: it never writes config.json. The primary does, and says when it changed. */
+export interface FollowerConfig {
+    recheckMs: number;
+    /** The primary's key, in case config.json could not be written. */
+    replayEncryptionKey: string;
 }
 /** A redact key as typed (trimmed). Keys that are empty, too long or not a string are dropped. */
 export declare function cleanRedactKeys(value: unknown): string[] | null;
@@ -37,4 +47,4 @@ export declare function parseRedaction(value: unknown, base?: RedactionConfig): 
     config: RedactionConfig;
     problems: string[];
 };
-export declare function createConfigStore(configPath: string, options: AgentGatewayOptions): ConfigStore;
+export declare function createConfigStore(configPath: string, options: AgentGatewayOptions, follower?: FollowerConfig): ConfigStore;

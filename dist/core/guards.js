@@ -3,9 +3,10 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.validateDedupe = exports.validateBudget = void 0;
+exports.unguarded = exports.validateDedupe = exports.validateBudget = void 0;
 exports.extractAmount = extractAmount;
 exports.callerIdOf = callerIdOf;
+exports.guardInput = guardInput;
 exports.createGuards = createGuards;
 const crypto_1 = __importDefault(require("crypto"));
 var policy_1 = require("./policy");
@@ -60,6 +61,34 @@ function extractAmount(body) {
 function callerIdOf(caller) {
     return caller.agentKeyId !== null ? `key:${caller.agentKeyId}` : `ip:${caller.ip}`;
 }
+function fingerprintOf(ruleKey, spec, body) {
+    const values = [];
+    for (const f of spec.fields) {
+        const r = (0, policy_2.resolveField)({ body, query: {}, headers: {} }, f);
+        if (!r.found || (typeof r.value === "object" && r.value !== null))
+            return null; // cannot identify the action
+        values.push(r.value);
+    }
+    return crypto_1.default.createHash("sha256").update(`${ruleKey}\n${JSON.stringify(values)}`).digest("hex");
+}
+/** Null when no guard applies: the decision stands and nothing needs to be locked or recorded. */
+function guardInput(ruleKey, rule, decision, body, callerId, dryRun) {
+    if (!ruleKey || !rule || (!rule.budget && !rule.dedupe) || decision.mode === "BLOCK")
+        return null;
+    const amount = rule.budget ? (0, policy_2.resolveField)({ body, query: {}, headers: {} }, rule.budget.field) : null;
+    return {
+        ruleKey,
+        decision,
+        budget: rule.budget ?? null,
+        dedupe: rule.dedupe ?? null,
+        fingerprint: rule.dedupe ? fingerprintOf(ruleKey, rule.dedupe, body) : null,
+        amount: amount?.found && typeof amount.value === "number" && Number.isFinite(amount.value) && amount.value >= 0 ? amount.value : null,
+        callerId,
+        dryRun,
+    };
+}
+const unguarded = (decision) => ({ decision, reason: null, commit: async () => undefined, release: () => undefined });
+exports.unguarded = unguarded;
 function createGuards(ctx) {
     const locks = new Map();
     const timed = (p, label) => (0, utils_1.withTimeout)(p, ctx.dbTimeoutMs, label);
@@ -81,36 +110,25 @@ function createGuards(ctx) {
                 locks.delete(key);
         };
     }
-    function fingerprintOf(ruleKey, spec, body) {
-        const values = [];
-        for (const f of spec.fields) {
-            const r = (0, policy_2.resolveField)({ body, query: {}, headers: {} }, f);
-            if (!r.found || (typeof r.value === "object" && r.value !== null))
-                return null; // cannot identify the action
-            values.push(r.value);
-        }
-        return crypto_1.default.createHash("sha256").update(`${ruleKey}\n${JSON.stringify(values)}`).digest("hex");
-    }
     async function spent(ruleKey, spec, callerId) {
         const since = Date.now() - spec.windowMinutes * 60000;
         const row = await timed(ctx.db.get(`SELECT SUM(amount) AS s FROM guard_ledger WHERE rule_key = ? AND kind = 'spend' AND ts >= ?${callerId ? " AND caller = ?" : ""}`, callerId ? [ruleKey, since, callerId] : [ruleKey, since]), "budget lookup");
         return row?.s ?? 0;
     }
     async function evaluate(ruleKey, rule, decision, body, callerId, dryRun = false) {
-        const passthrough = { decision, reason: null, commit: async () => undefined, release: () => undefined };
-        if (!ruleKey || !rule || (!rule.budget && !rule.dedupe) || decision.mode === "BLOCK")
-            return passthrough;
+        const input = guardInput(ruleKey, rule, decision, body, callerId, dryRun);
+        return input ? open(input) : (0, exports.unguarded)(decision);
+    }
+    async function open({ ruleKey, decision, budget, dedupe, fingerprint, amount, callerId, dryRun }) {
         const release = await lock(ruleKey);
         try {
             let current = decision;
             let reason = null;
-            let fingerprint = null;
             let spendAmount = null;
             // ---- duplicate protection ----
-            if (rule.dedupe) {
-                fingerprint = fingerprintOf(ruleKey, rule.dedupe, body);
+            if (dedupe) {
                 if (fingerprint) {
-                    const since = Date.now() - rule.dedupe.windowMinutes * 60000;
+                    const since = Date.now() - dedupe.windowMinutes * 60000;
                     // A duplicate of something allowed, waiting, executing or executed. Rejected / expired
                     // attempts do not count, so a legitimately retried action is not refused forever.
                     const dup = await timed(ctx.db.get(`SELECT g.id FROM guard_ledger g LEFT JOIN pending_actions p ON p.id = g.action_id
@@ -118,25 +136,24 @@ function createGuards(ctx) {
                  AND (g.action_id IS NULL OR p.status IN ('PENDING', 'EXECUTING', 'APPROVED', 'FAILED'))
                LIMIT 1`, [ruleKey, fingerprint, since]), "duplicate lookup");
                     if (dup) {
-                        current = { mode: rule.dedupe.onDuplicate, matched: "duplicate" };
-                        reason = `Duplicate of an action already sent in the last ${rule.dedupe.windowMinutes} minutes (${rule.dedupe.fields.join(", ")}).`;
+                        current = { mode: dedupe.onDuplicate, matched: "duplicate" };
+                        reason = `Duplicate of an action already sent in the last ${dedupe.windowMinutes} minutes (${dedupe.fields.join(", ")}).`;
                     }
                 }
             }
             // ---- spending budget (only for what would run without a human) ----
-            if (rule.budget && current.mode === "ALLOW") {
-                const spec = rule.budget;
-                const amount = (0, policy_2.resolveField)({ body, query: {}, headers: {} }, spec.field);
-                if (!amount.found || typeof amount.value !== "number" || !Number.isFinite(amount.value) || amount.value < 0) {
+            if (budget && current.mode === "ALLOW") {
+                const spec = budget;
+                if (amount === null) {
                     // Fail closed: an amount we cannot read cannot be checked against the budget.
                     current = { mode: spec.onExceed, matched: "budget" };
                     reason = `${spec.field} is missing or not a number, so the spending budget cannot be checked.`;
                 }
                 else {
                     const used = await spent(ruleKey, spec, spec.per === "caller" ? callerId : null);
-                    if (used + amount.value > spec.max) {
+                    if (used + amount > spec.max) {
                         current = { mode: spec.onExceed, matched: "budget" };
-                        reason = `Spending budget reached: ${used} of ${spec.max} used in the last ${spec.windowMinutes} minutes; this request adds ${amount.value}.`;
+                        reason = `Spending budget reached: ${used} of ${spec.max} used in the last ${spec.windowMinutes} minutes; this request adds ${amount}.`;
                         const wsMatch = /^ws:(\d+)\|(.*)$/.exec(ruleKey);
                         const label = wsMatch ? `${wsMatch[2]} (${ctx.workspaces.get(Number(wsMatch[1]))?.name ?? `workspace ${wsMatch[1]}`})` : ruleKey;
                         ctx.alerts.event("budget", ruleKey, `Spending budget reached on ${label}`, [
@@ -147,7 +164,7 @@ function createGuards(ctx) {
                         ]);
                     }
                     else {
-                        spendAmount = amount.value;
+                        spendAmount = amount;
                     }
                 }
             }
@@ -245,5 +262,5 @@ function createGuards(ctx) {
             return null;
         return `${used} of ${spec.max} already used in the last ${spec.windowMinutes} minutes; this request adds ${amount.value}.`;
     }
-    return { evaluate, recordApproved, usage, budgetExceededBy };
+    return { evaluate, open, recordApproved, usage, budgetExceededBy };
 }

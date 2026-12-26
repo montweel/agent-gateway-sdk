@@ -40,6 +40,17 @@ export interface ConfigStore {
     viewerToken: string | undefined;
     configCorrupted: boolean;
   };
+  /** "workers" as written in config.json (see cluster/workers.ts), or undefined. */
+  workersSetting(): unknown;
+  /** Look at the file again on the next load() (it only matters for a cluster worker's store). */
+  invalidate(): void;
+}
+
+/** A cluster worker's store: it never writes config.json. The primary does, and says when it changed. */
+export interface FollowerConfig {
+  recheckMs: number;
+  /** The primary's key, in case config.json could not be written. */
+  replayEncryptionKey: string;
 }
 
 function cleanHeaderName(value: unknown, fallback: string): string {
@@ -231,7 +242,7 @@ export function parseRedaction(value: unknown, base: RedactionConfig = DEFAULT_C
 const newSecret = (): string => randomHex(32);
 const validSecret = (v: unknown): v is string => typeof v === "string" && v.length >= 32;
 
-export function createConfigStore(configPath: string, options: AgentGatewayOptions): ConfigStore {
+export function createConfigStore(configPath: string, options: AgentGatewayOptions, follower?: FollowerConfig): ConfigStore {
   // Redaction must not switch itself off because somebody left a comma in config.json: while the file
   // cannot be read, the last good settings stay in force (at startup: on, with the defaults).
   let lastRedaction: RedactionConfig | undefined;
@@ -262,7 +273,7 @@ export function createConfigStore(configPath: string, options: AgentGatewayOptio
       console.error("Could not parse config.json:", err);
       return { raw: {}, parseError: true, redaction: redactionFallback() };
     }
-  });
+  }, follower?.recheckMs);
 
   // Used only if the generated secret cannot be written to disk.
   let memorySecret: string | undefined;
@@ -281,7 +292,7 @@ export function createConfigStore(configPath: string, options: AgentGatewayOptio
       // SSO trust was switched on without a secret (or the file was edited by
       // hand): create one now so the headers are never trusted unauthenticated.
       secret = memorySecret ?? newSecret();
-      if (!parseError) {
+      if (!parseError && !follower) {
         try {
           persist({ ...raw, ssoSharedSecret: secret });
           memorySecret = undefined;
@@ -346,6 +357,7 @@ export function createConfigStore(configPath: string, options: AgentGatewayOptio
   function replayEncryptionKey(): string {
     const { raw, parseError } = cache.get();
     if (validKey(raw.replayEncryptionKey)) return raw.replayEncryptionKey;
+    if (follower) return follower.replayEncryptionKey;
     if (memoryReplayKey) return memoryReplayKey;
 
     const key = newSecret(); // 32 random bytes as hex
@@ -385,5 +397,13 @@ export function createConfigStore(configPath: string, options: AgentGatewayOptio
     };
   }
 
-  return { load, save, rotateSsoSharedSecret, replayEncryptionKey, resolveStaticTokens };
+  return {
+    load,
+    save,
+    rotateSsoSharedSecret,
+    replayEncryptionKey,
+    resolveStaticTokens,
+    workersSetting: () => cache.get().raw.workers,
+    invalidate: () => cache.invalidate(),
+  };
 }

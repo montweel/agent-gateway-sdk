@@ -4,6 +4,7 @@ exports.cleanEndUser = cleanEndUser;
 exports.endUserOf = endUserOf;
 exports.formatResponse = formatResponse;
 exports.captureResponse = captureResponse;
+const bulkWrites_1 = require("./bulkWrites");
 const db_1 = require("./db");
 const constants_1 = require("./constants");
 const crypto_1 = require("./crypto");
@@ -96,7 +97,7 @@ function formatResponse(ctx, c) {
 /** Stores the response on its audit row and lets the ledger seal it. Best effort, never throws. */
 async function store(ctx, logId, payload) {
     try {
-        const r = await (0, db_1.retryBusy)(() => ctx.db.run("UPDATE agent_logs SET response_payload = ?, response_pending = NULL WHERE id = ? AND row_hash IS NULL", [payload, logId]), STORE_RETRY_MS);
+        const r = await (0, db_1.retryBusy)(() => ctx.db.run(bulkWrites_1.RECORD_RESPONSE_SQL, [payload, logId]), STORE_RETRY_MS);
         if (r.changes === 0)
             console.warn(`Audit row #${logId} was sealed before its response arrived; the response was not recorded.`);
         ctx.ledger.kick();

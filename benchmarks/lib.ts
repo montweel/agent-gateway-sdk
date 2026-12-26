@@ -1,5 +1,5 @@
 /** Process, temp-folder and database helpers shared by the load test and the chaos suite. */
-import { spawn } from "child_process";
+import { execFileSync, spawn } from "child_process";
 import type { ChildProcess } from "child_process";
 import fs from "fs";
 import net from "net";
@@ -16,6 +16,18 @@ export const ADMIN_TOKEN = "benchmark-admin-token-0123456789abcdef";
 export const SECRETS = [["AKIA", "IOSFODNN7EXAMPLE"].join(""), ["4111 1111", " 1111 1111"].join("")];
 export const WORK = fs.mkdtempSync(path.join(os.tmpdir(), "mont-bench-"));
 
+/** The benchmark measures dist/, so dist/ must be what src/ compiles to. Compiled in the temp folder. */
+export function checkDist(): void {
+  const fresh = path.join(WORK, "fresh");
+  execFileSync(process.execPath, [path.join(ROOT, "node_modules", "typescript", "bin", "tsc"), "-p", ROOT, "--outDir", fresh], { stdio: ["ignore", process.stderr, process.stderr] });
+  const read = (f: string): string => fs.readFileSync(f, "utf8").replace(/\r\n/g, "\n");
+  for (const rel of fs.readdirSync(fresh, { recursive: true, encoding: "utf8" })) {
+    if (!rel.endsWith(".js")) continue;
+    const built = path.join(DIST, rel);
+    if (!fs.existsSync(built) || read(built) !== read(path.join(fresh, rel))) throw new Error(`dist/${rel} is out of date. Run "npm run build" first.`);
+  }
+}
+
 export const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 export async function waitFor(fn: () => Promise<boolean> | boolean, timeoutMs: number, everyMs = 50): Promise<boolean> {
@@ -27,7 +39,8 @@ export async function waitFor(fn: () => Promise<boolean> | boolean, timeoutMs: n
   }
 }
 
-let idCount = 0;
+/** Load generators that run side by side (cluster.ts) start at different numbers. */
+let idCount = Number(process.env.BENCH_ID_BASE ?? 0);
 /** Letters only: digits could look like a phone or card number and be masked in the audit log. */
 export function nextId(): string {
   let n = idCount++;
@@ -161,13 +174,13 @@ export interface Gateway {
 }
 
 /** Launches the published CLI build under plain node. Does not wait for it. */
-export async function launchGateway(dir: string, args: string[] = ["start"]): Promise<Gateway> {
+export async function launchGateway(dir: string, args: string[] = ["start"], env: Record<string, string> = {}): Promise<Gateway> {
   const port = await freePort();
   const adminPort = await freePort();
   const [command, ...rest] = args;
   const proc = new Proc(["--require", path.join(__dirname, "probe.cjs"), path.join(DIST, "cli.js"), command, ...rest, "--port", String(port), "--admin-port", String(adminPort), "--data-dir", dir], {
     cwd: dir,
-    env: { ADMIN_TOKEN },
+    env: { ADMIN_TOKEN, ...env },
   });
   return { proc, port, adminPort, dir, dbPath: path.join(dir, "logs.db") };
 }
@@ -178,8 +191,8 @@ export async function isUp(g: Gateway, timeoutMs = 20_000): Promise<boolean> {
   return !g.proc.exited && g.proc.output.includes("Data folder:");
 }
 
-export async function startGateway(dir: string, args?: string[]): Promise<Gateway> {
-  const g = await launchGateway(dir, args);
+export async function startGateway(dir: string, args?: string[], env?: Record<string, string>): Promise<Gateway> {
+  const g = await launchGateway(dir, args, env);
   if (!(await isUp(g))) throw new Error(`The gateway did not start:\n${g.proc.output.slice(-2000)}`);
   return g;
 }

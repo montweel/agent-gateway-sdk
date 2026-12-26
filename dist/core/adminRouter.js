@@ -21,6 +21,7 @@ const workspaceRoutes_1 = require("./routes/workspaceRoutes");
 const auditRoutes_1 = require("./routes/auditRoutes");
 const complianceRoutes_1 = require("./routes/complianceRoutes");
 const toolRoutes_1 = require("./routes/toolRoutes");
+const clusterRoutes_1 = require("./routes/clusterRoutes");
 /**
  * Admin API. Mount it BEFORE the gateway so it is never intercepted.
  * Order matters: public auth routes, then the auth/RBAC middleware, then everything else.
@@ -58,6 +59,7 @@ function createAdminRouter(ctx) {
     (0, auditRoutes_1.registerAuditRoutes)(router, ctx);
     (0, complianceRoutes_1.registerComplianceRoutes)(router, ctx);
     (0, toolRoutes_1.registerToolRoutes)(router, ctx);
+    (0, clusterRoutes_1.registerClusterRoutes)(router, ctx);
     router.use((err, _req, res, _next) => {
         (0, utils_1.sendCaughtError)(res, err);
     });

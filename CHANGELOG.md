@@ -1,5 +1,28 @@
 # Changelog
 
+## v2.4.0
+
+### Before you upgrade
+
+- **Nothing changes unless you ask for it.** The default is still one process, on every plan. The database schema is the same as in v2.3, so there is no migration, and existing hash chains still verify.
+
+### Added
+
+- **Multi-core cluster mode (Pro and Agency).** `start` and `mcp-http` take `--workers <n|auto>` (or `MONT_WORKERS`, or `"workers"` in `config.json`). Worker processes share the port and do the parsing, policy, tool-scanning and DLP work. One primary process owns `logs.db`, rate limits, budgets, approvals, notifications and the admin console, so nothing drifts between workers. Without a license, asking for more than one worker ends with exit code 1. With 2 workers, the benchmark laptop served 1.25 to 1.5 times the requests of 1 worker at 128 connections.
+- **`--workers auto`** picks half of the logical CPU cores, from 2 to 4. On a single core it picks 1: an ordinary single process that needs no license. Ask for more by number, up to 64.
+- **Worker health.** `GET /api/agent-admin/cluster`, gauges in `/metrics`, and an indicator in the dashboard header.
+- **Cluster benchmark.** Run `npm run benchmark:cluster` in a clone of the repository.
+
+### Changed
+
+- **Batched audit writer, on every plan.** Waiting audit rows go to SQLite as one prepared statement instead of one each, and so do the responses recorded on them. An audited request now takes about 10x less of the main thread's time to write (51 to 5 µs), and a single gateway handles about 5 to 16% more requests per second. Audit rows also no longer wait behind hash-chain sealing. Durability, fail-closed behavior and the hash chain work as before.
+- **Much lower tail latency when processes share a `logs.db`.** In a burst from 4 processes, the worst p99 fell from 736 to 237 ms (medians of 3 runs; up to 6x lower in a single run) and combined throughput rose from 1,415 to 2,315 req/s.
+- **The dashboard header fits narrow windows.**
+
+### Fixed
+
+- **The Docker image starts again.** The `sqlite3` addon needs glibc 2.38, but the image was based on Debian bookworm (glibc 2.36), so the v2.3.0 container stopped at once with `GLIBC_2.38 not found`. The image is now based on Debian trixie, still with Node 22, and its build fails if the addon cannot be loaded.
+
 ## v2.3.0
 
 ### Before you upgrade

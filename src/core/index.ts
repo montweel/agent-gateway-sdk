@@ -38,8 +38,10 @@
  *   simulator.ts    v2.0 policy time-machine (replay history through a ruleset)
  *   responseGuard.ts v2.0 outbound exfiltration breaker (bulk dumps, secrets in responses)
  *   payloadPatch.ts v2.0 Edit & Approve merge of approver edits into the original request
+ *   ../cluster/*    multi-core mode of the CLI (`--workers`): a primary that owns SQLite, and workers
  */
 import crypto from "crypto";
+import { Router } from "express";
 import path from "path";
 import type { AgentGateway, AgentGatewayOptions } from "./types";
 import type { GatewayContext, SetupState } from "./context";
@@ -53,7 +55,7 @@ import { createApprovalBridges } from "./notify";
 import { createRedactor, normalizeRedactKey } from "./redactor";
 import { newInstanceId, reapOrphanedMcp } from "./instance";
 import { createMcpGuard } from "./toolGuard";
-import { createGuards } from "./guards";
+import { createGuards, guardInput, unguarded } from "./guards";
 import { createEmergencyStore } from "./operatingMode";
 import { createAlerts } from "./alerts";
 import { modeLabel } from "./protection";
@@ -72,6 +74,16 @@ import { createDiscoveryRouter } from "./discovery";
 import { createWorkspaceStore } from "./workspaces";
 import { createAuditLedger } from "./auditLedger";
 import { createToolPins } from "./toolPins";
+import type { PinReader } from "./toolPins";
+import type { Db } from "./db";
+import type { LicenseService, LicenseStatus } from "./license";
+import type { AuditLedger } from "./auditLedger";
+import type { ApprovalService } from "./approvals";
+import type { Notifier } from "./notify";
+import type { Alerts } from "./alerts";
+import type { Guards } from "./guards";
+import type { SharedLimiters } from "./rateLimit";
+import type { FollowerConfig } from "./config";
 import { createWireDlp, storageRedactor } from "./wireDlp";
 import { createPolicyModeResolver, monitorBanner, rulesWithMode } from "./policyMode";
 
@@ -114,29 +126,65 @@ export { canonicalJson } from "./toolPins";
 export { createWireScanner } from "./wireRedactor";
 export type { WireFinding, WireScan, WireScanner } from "./wireRedactor";
 
+/**
+ * A cluster worker's stand-ins for everything that must exist once per installation. They ask the
+ * primary process over IPC (../cluster/worker.ts); the rest of the gateway does not know the difference.
+ */
+export interface WorkerServices {
+  db: Db;
+  shared: SharedLimiters;
+  license: LicenseService;
+  ledger: AuditLedger;
+  notifier: Notifier;
+  alerts: Alerts;
+  approvals: ApprovalService;
+  guards: Pick<Guards, "open">;
+  readPin: PinReader;
+  config: FollowerConfig;
+  /** Shared, so that a replay sent by the primary is recognised by whichever worker receives it. */
+  replaySecret: string;
+}
+
+/** Internal: how the cluster changes the gateway it builds. createAgentGateway() uses none of it. */
+export interface GatewayParts {
+  /** Primary: sees every statement (to tell the workers what changed). */
+  wrapDb?: (db: Db) => Db;
+  /** Runs once the license is known, before anything starts. Throwing makes `ready` reject. */
+  checkLicense?: (status: LicenseStatus) => void;
+  worker?: WorkerServices;
+}
+
 export function createAgentGateway(options: AgentGatewayOptions = {}): AgentGateway {
+  return buildGateway(options).gateway;
+}
+
+export function buildGateway(options: AgentGatewayOptions, parts: GatewayParts = {}): { gateway: AgentGateway; ctx: GatewayContext } {
+  const { worker } = parts;
   const port = options.port ?? 3000;
   const rulesPath = options.rulesPath ?? path.resolve(process.cwd(), "rules.json");
   const configPath = options.configPath ?? path.resolve(process.cwd(), "config.json");
   const dbPath = options.dbPath ?? path.resolve(process.cwd(), "logs.db");
 
-  const db = createDatabase(dbPath);
-  const config = createConfigStore(configPath, options);
+  const ownDb = worker ? worker.db : createDatabase(dbPath);
+  const db = parts.wrapDb ? parts.wrapDb(ownDb) : ownDb;
+  const config = createConfigStore(configPath, options, worker?.config);
   const policyMode = createPolicyModeResolver(config, options.mode, process.env.MONT_MODE);
-  const rules = createRulesStore(rulesPath);
+  const rules = createRulesStore(rulesPath, worker?.config.recheckMs);
   const limiters = createLimiters();
   const userCount = createUserCountCache(db);
-  const license = createLicenseService(db, {
-    licenseFile: path.join(path.dirname(dbPath), "mont-state.json"),
-    anchorFile: options.licenseAnchorFile,
-    licenseKey: options.licenseKey,
-  });
+  const license =
+    worker?.license ??
+    createLicenseService(db, {
+      licenseFile: path.join(path.dirname(dbPath), "mont-state.json"),
+      anchorFile: options.licenseAnchorFile,
+      licenseKey: options.licenseKey,
+    });
   const workspaces = createWorkspaceStore(
     db,
     rules,
     typeof options.workspaceRefreshMs === "number" && options.workspaceRefreshMs >= 50 ? options.workspaceRefreshMs : 2_000
   );
-  const ledger = createAuditLedger(db);
+  const ledger = worker?.ledger ?? createAuditLedger(db);
   const auth = createAuthService(db, config, userCount, limiters, license);
   const agentKeys = createAgentKeyStore(db);
   const settings = createSettingsStore(db);
@@ -169,7 +217,7 @@ export function createAgentGateway(options: AgentGatewayOptions = {}): AgentGate
     telegramPollTimeoutSec:
       typeof options.telegramPollTimeoutSec === "number" && options.telegramPollTimeoutSec >= 0 ? Math.min(50, options.telegramPollTimeoutSec) : 25,
   };
-  const notifier = createNotifier(settings, redactor, endpoints, () => license.current().features);
+  const notifier = worker?.notifier ?? createNotifier(settings, redactor, endpoints, () => license.current().features);
   const instanceId = newInstanceId();
   const emergency = createEmergencyStore(
     db,
@@ -191,10 +239,16 @@ export function createAgentGateway(options: AgentGatewayOptions = {}): AgentGate
     : null;
 
   async function initialise(): Promise<void> {
+    if (worker) {
+      // The primary has migrated the database, checked the license and printed the notices.
+      await Promise.all([settings.load(), blocklist.load(), emergency.load(), workspaces.load()]);
+      return;
+    }
     await db.init();
     // Restore trial start + license key from mont-state.json / ~/.montweel/anchor.json if logs.db was deleted.
     await license.restoreState();
     await license.refresh();
+    parts.checkLicense?.(license.current());
     // If either of these cannot be read, `ready` rejects and every /api/* request fails closed (503).
     await settings.load();
     await blocklist.load();
@@ -249,7 +303,7 @@ export function createAgentGateway(options: AgentGatewayOptions = {}): AgentGate
 
   const ctx = {
     port,
-    replaySecret: crypto.randomBytes(32).toString("hex"),
+    replaySecret: worker?.replaySecret ?? crypto.randomBytes(32).toString("hex"),
     ready,
     dbTimeoutMs,
     db,
@@ -257,6 +311,7 @@ export function createAgentGateway(options: AgentGatewayOptions = {}): AgentGate
     policyMode,
     rules,
     limiters,
+    shared: worker?.shared ?? limiters,
     auth,
     agentKeys,
     license,
@@ -273,11 +328,12 @@ export function createAgentGateway(options: AgentGatewayOptions = {}): AgentGate
     workspaces,
     ledger,
   } as Omit<GatewayContext, "approvals" | "bridges" | "guards" | "alerts" | "toolPins"> as GatewayContext;
-  ctx.approvals = createApprovalService(ctx);
+  ctx.approvals = worker?.approvals ?? createApprovalService(ctx);
   ctx.bridges = createApprovalBridges(ctx, endpoints);
   ctx.guards = createGuards(ctx);
-  ctx.alerts = createAlerts(ctx, alertIntervalMs);
-  ctx.toolPins = createToolPins(ctx);
+  ctx.alerts = worker?.alerts ?? createAlerts(ctx, alertIntervalMs);
+  ctx.toolPins = createToolPins(ctx, worker?.readPin);
+  if (worker) return { gateway: workerGateway(ctx, worker), ctx };
   settings.onChange(() => ctx.bridges.kick());
   emergency.onChange((state, previous) => {
     console.log(`[agent-gateway] Emergency mode: ${previous.mode} -> ${state.mode}${state.changedBy ? ` (by ${state.changedBy})` : ""}`);
@@ -343,7 +399,7 @@ export function createAgentGateway(options: AgentGatewayOptions = {}): AgentGate
   }, RATE_WINDOW_MS);
   cleanupTimer.unref();
 
-  return {
+  const gateway: AgentGateway = {
     agentGateway: createInterceptor(ctx),
     adminRouter: createAdminRouter(ctx),
     discoveryRouter: createDiscoveryRouter(ctx),
@@ -360,20 +416,44 @@ export function createAgentGateway(options: AgentGatewayOptions = {}): AgentGate
       workspaces.stop();
       license.stop();
       await ctx.bridges.stop();
-      // Held MCP calls die with this process: make sure they can never be approved later.
-      for (const id of [...ctx.mcpWaiters.keys()]) {
-        await db
-          .run("UPDATE pending_actions SET status = 'EXPIRED', encrypted_payload = NULL, response_preview = ? WHERE id = ? AND status = 'PENDING'", [
-            "Expired: the gateway shut down while this MCP tool call was waiting; it was never executed.",
-            id,
-          ])
-          .catch(() => undefined);
-      }
-      ctx.mcpWaiters.clear();
+      await expireHeldCalls(ctx);
       // Seal what this process wrote, then stop the sealer before the database closes.
       await ready.then(() => ledger.sealPending()).catch(() => undefined);
       ledger.stop();
       await db.close();
     },
+  };
+  return { gateway, ctx };
+}
+
+/** Held MCP calls die with this process: make sure they can never be approved later. */
+async function expireHeldCalls(ctx: GatewayContext): Promise<void> {
+  for (const id of [...ctx.mcpWaiters.keys()]) {
+    await ctx.db
+      .run("UPDATE pending_actions SET status = 'EXPIRED', encrypted_payload = NULL, response_preview = ? WHERE id = ? AND status = 'PENDING'", [
+        "Expired: the gateway shut down while this MCP tool call was waiting; it was never executed.",
+        id,
+      ])
+      .catch(() => undefined);
+  }
+  ctx.mcpWaiters.clear();
+}
+
+/** The request path only. No timers and no background services: the primary runs those, once. */
+function workerGateway(ctx: GatewayContext, worker: WorkerServices): AgentGateway {
+  // Budgets and duplicates are checked and recorded in the primary, under its per-rule lock.
+  ctx.guards.evaluate = async (ruleKey, rule, decision, body, callerId, dryRun = false) => {
+    const input = guardInput(ruleKey, rule, decision, body, callerId, dryRun);
+    return input ? worker.guards.open(input) : unguarded(decision);
+  };
+  return {
+    agentGateway: createInterceptor(ctx),
+    adminRouter: Router(), // the primary serves the admin API
+    discoveryRouter: createDiscoveryRouter(ctx),
+    approvalCallbackRouter: createApprovalCallbackRouter(ctx),
+    mcp: createMcpGuard(ctx),
+    adminListener: null,
+    ready: ctx.ready,
+    close: () => expireHeldCalls(ctx),
   };
 }

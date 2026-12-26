@@ -90,6 +90,29 @@ export interface McpHttpProxyOptions {
      * header, a mws_ key, or a /w/:slug mount: `app.use("/w/:slug/mcp", router)`).
      */
     workspace?: string;
+    /** @internal Set by cluster workers (cluster/worker.ts). */
+    sessionRelay?: SessionRelay;
+}
+/** A POST of a legacy HTTP+SSE client, without its connection, so that another process can handle it. */
+export interface LegacyPost {
+    sessionId: string;
+    body: unknown;
+    headers: Array<[string, string]>;
+    userAgent: string | null;
+    agentKey: string | null;
+    reason: string | null;
+    workspace: string | null;
+}
+/**
+ * In a cluster, a legacy client's POST may reach another worker than the one that holds its event stream.
+ * Session ids start with the tag of the worker that made them, and that worker is given the message.
+ */
+export interface SessionRelay {
+    tag: string;
+    /** False when the session is gone. */
+    forward(post: LegacyPost, tag: string): Promise<boolean>;
+    /** Registers what handles posts relayed to this process. */
+    onPost(deliver: (post: LegacyPost) => boolean): void;
 }
 export declare function createMcpHttpProxy(gateway: AgentGateway, opts: McpHttpProxyOptions): Router;
 export interface McpStdioProxyOptions {

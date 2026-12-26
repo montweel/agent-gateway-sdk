@@ -1,6 +1,7 @@
 import crypto from "crypto";
 import path from "path";
 import type { GatewayContext } from "./context";
+import type { Db } from "./db";
 import type { McpSecurityConfig } from "./types";
 import type { Caller } from "./pendingQueue";
 import { createAudit } from "./pendingQueue";
@@ -230,6 +231,23 @@ export interface ToolPins {
   forCall(serverId: string | null, toolName: string): Promise<CallPin>;
 }
 
+/**
+ * What forCall() needs from SQLite: the tool's pin, or for a tool without one, how many the server has.
+ * Cluster workers answer from memory until the primary says that a pin changed.
+ */
+export interface PinLookup {
+  row: PinRow | undefined;
+  /** Pins of this server; 0 when there is a row. */
+  count: number;
+}
+export type PinReader = (serverId: string, toolName: string) => Promise<PinLookup>;
+
+export async function readPin(db: Db, serverId: string, toolName: string): Promise<PinLookup> {
+  const row = await getPin(db, serverId, toolName);
+  if (row) return { row, count: 0 };
+  return { row, count: (await db.get<{ n: number }>("SELECT COUNT(*) AS n FROM tool_schema_pins WHERE server_id = ?", [serverId]))?.n ?? 0 };
+}
+
 type PinDeps = Pick<GatewayContext, "db" | "redactor" | "dbTimeoutMs" | "ledger">;
 
 const MUTABLE = ["schema_hash", "raw_descriptor", "status", "updated_at", "pending_hash", "pending_descriptor", "observed_hash", "findings", "approved_by"] as const;
@@ -304,7 +322,7 @@ export async function approvePin(deps: PinDeps, serverId: string, toolName: stri
   return { ok: true, row: next };
 }
 
-export function createToolPins(ctx: GatewayContext): ToolPins {
+export function createToolPins(ctx: GatewayContext, read: PinReader = (serverId, toolName) => readPin(ctx.db, serverId, toolName)): ToolPins {
   const audit = createAudit(ctx);
   const timed = <T>(p: Promise<T>, label: string): Promise<T> => withTimeout(p, ctx.dbTimeoutMs, label);
   // Lists of one server are processed one after the other, so a first sight is recorded once.
@@ -567,13 +585,10 @@ export function createToolPins(ctx: GatewayContext): ToolPins {
 
     async forCall(serverId, toolName) {
       const cfg = ctx.config.load().mcpSecurity;
-      const row = serverId === null ? undefined : await timed(getPin(ctx.db, serverId, toolName), "tool pin lookup");
+      const { row, count } = serverId === null ? { row: undefined, count: 0 } : await timed(read(serverId, toolName), "tool pin lookup");
       if (!row) {
         // Beyond the limit nothing is recorded, so "never listed" proves nothing: refuse.
-        const full =
-          serverId !== null &&
-          ((await timed(ctx.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM tool_schema_pins WHERE server_id = ?", [serverId]), "tool pin count"))?.n ?? 0) >= MAX_PINS_PER_SERVER;
-        if (full) return { hash: null, block: { kind: "untrusted", reason: `the server lists more than ${MAX_PINS_PER_SERVER} tools and this one is not pinned` }, shadow: null };
+        if (count >= MAX_PINS_PER_SERVER) return { hash: null, block: { kind: "untrusted", reason: `the server lists more than ${MAX_PINS_PER_SERVER} tools and this one is not pinned` }, shadow: null };
         const block: PinBlock | null = cfg.rugPull.trustOnFirstUse
           ? null
           : { kind: "untrusted", reason: serverId === null ? "the transport did not say which MCP server it belongs to" : "never listed by the server, so never approved" };

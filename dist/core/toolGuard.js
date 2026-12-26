@@ -59,9 +59,10 @@ function createMcpGuard(ctx) {
             const entry = ctx.workspaces.lookupEntry(wsId, constants_1.MCP_RULE_METHOD, path);
             // Rate limit (per caller, per rule when the rule sets one).
             const custom = typeof entry?.rule.rateLimit === "number" && entry.rule.rateLimit > 0 ? entry.rule.rateLimit : null;
-            const rate = custom
-                ? ctx.limiters.checkRateLimit(req.caller.ip, custom, (0, workspaces_1.scopedRuleKey)(wsId, entry.key))
-                : ctx.limiters.checkRateLimit(req.caller.ip, config.rateLimitPerMinute);
+            const counted = custom
+                ? ctx.shared.checkRateLimit(req.caller.ip, custom, (0, workspaces_1.scopedRuleKey)(wsId, entry.key))
+                : ctx.shared.checkRateLimit(req.caller.ip, config.rateLimitPerMinute);
+            const rate = counted instanceof Promise ? await timed(counted, "rate limit") : counted;
             const monitored = ctx.policyMode.forRule(entry?.rule) === "monitor";
             const floor = () => (monitored ? (0, operatingMode_1.emergencyFloor)(ctx, constants_1.MCP_RULE_METHOD, "mcp", workspace) : null);
             const limited = (who) => {
@@ -351,7 +352,7 @@ function createMcpGuard(ctx) {
             timer.unref();
             // Decisions taken by another process (or by direct DB updates such as revoke) arrive via SQLite.
             let polling = false;
-            poll = setInterval(() => {
+            const look = () => {
                 if (polling || settled || decided)
                     return;
                 polling = true;
@@ -362,7 +363,8 @@ function createMcpGuard(ctx) {
                     .finally(() => {
                     polling = false;
                 });
-            }, 750);
+            };
+            poll = setInterval(look, 750);
             poll.unref();
             // Same-process decisions take the fast path and get the result back synchronously.
             let reserved = false;
@@ -391,6 +393,7 @@ function createMcpGuard(ctx) {
                     }
                     return run(override);
                 },
+                look,
             });
         });
     }

@@ -43,6 +43,8 @@ Every decision is **fail-closed**. A request reaches your API only after every c
 
 Requires **Node.js 20.17+** (or [Docker](#deploy-with-docker)).
 
+> **Linux:** the prebuilt binary of `sqlite3` 6.0.1 needs **glibc 2.38 or newer** (Debian 13+, Ubuntu 24.04+). On older distros such as Debian 12 or Ubuntu 22.04 it fails with `GLIBC_2.38 not found`: run `npm rebuild sqlite3 --build-from-source` after installing (needs Python 3, `make` and a C++ compiler), or use the [official Docker image](#deploy-with-docker).
+
 ### (a) Express middleware: inside your Node.js app
 
 ```bash
@@ -125,6 +127,7 @@ Then open the admin console. **Gateway Setup** walks you through the rest withou
 - **About 2 ms median latency:** 1.2–1.6 ms through the HTTP proxy at 50–600 req/s, and 1.9–2.5 ms with wire DLP at 50–400 req/s. A direct call without Mont took 0.1 ms.
 - **900 req/s sustained** through one gateway with p95 ≤ 25 ms and p99 ≤ 50 ms, or 600 req/s with DLP scanning both directions.
 - **0 errors, 0 lost audit rows and 0 leaked secrets** in 212,670 load-test requests. Every hash chain verified afterwards.
+- **Batched audit writes (v2.4):** all waiting audit rows go to SQLite in one statement. That takes about 10x less of the main thread's time than one statement per row, with the same durability and hash chain.
 - **15 of 16 chaos scenarios passed:** crashes, corrupt rules, and locked or broken databases all fail closed. The exception is an operating-system limit: after a `SIGKILL`, an MCP server that ignores its closed stdin keeps running.
 
 | Workload | Load | Throughput | p50 | p95 | p99 |
@@ -133,18 +136,48 @@ Then open the admin console. **Gateway Setup** walks you through the rest withou
 | HTTP + wire DLP, both directions | paced arrivals | **598 req/s** | 7.3 ms | 21.7 ms | 31.6 ms |
 | MCP `tools/call` + tool pins + DLP | 10 connections | **1,257 req/s** | 7.2 ms | 13.1 ms | 16.9 ms |
 
-Several processes can share one `logs.db`. They write to the same file, so this buys integrity, not speed, and tail latency under a burst is much higher than in the table above:
+Several processes can share one `logs.db`. They write to the same file, so a second process adds some throughput, a fourth hardly any more, and tail latency under a burst is higher than in the table above:
 
 | Shared `logs.db`, burst of 25 connections per process | Combined throughput | Worst p99 | Lost or duplicate audit rows | Hash chain |
 |---|---|---|---|---|
-| 2 processes | 1,224 req/s | 297 ms | 0 | intact |
-| 4 processes | 1,030 req/s | 1,133 ms | 0 | intact |
+| 2 processes | 2,284 req/s | 59 ms | 0 | intact |
+| 4 processes | 2,315 req/s | 237 ms | 0 | intact |
+
+Medians of 3 runs of the shared-database scenario. The batched audit writer in v2.4 made the difference: v2.3 code measured the same way had a worst p99 of 199 ms with 2 processes and 736 ms with 4.
+
+To use more CPU cores for more throughput, run one gateway with several workers instead (Pro and Agency). See [cluster mode](#multi-core-cluster-mode-pro-and-agency).
 
 **What was measured:** these are end-to-end numbers (full proxy, wire DLP where listed, durable SQLite WAL persistence and SHA-256 hash chaining, with one Node.js JavaScript thread per gateway process) on a consumer laptop that also ran the load generator and the upstream, not an in-memory microbenchmark.
 
 **In practice:** LLM reasoning and upstream API calls take 500–5,000 ms, so about 2 ms of median gateway overhead is 0.4% or less, and one local instance comfortably serves hundreds of concurrent agents.
 
 **Reproduce it:** run `npm run benchmark` in a clone of this repo for the load test and the chaos suite (`npm run benchmark -- --full` for the longer run used here). Results vary with hardware and background load. These are from an Intel Core i5-1235U with 16 GB RAM, Windows 11 and Node 26, plugged in.
+
+### Multi-core cluster mode (Pro and Agency)
+
+```bash
+npx agent-gateway-sdk start --target http://localhost:4000 --workers auto   # or a number, up to 64
+npx agent-gateway-sdk mcp-http --upstream https://mcp.example.com/mcp --workers 4
+```
+
+`--workers <n>` runs `n` worker processes on the same port. They do the CPU work: HTTP and MCP parsing, rules, tool scanning and DLP. One more process, the primary, is the only one that opens `logs.db`. It also runs everything that must exist once: rate limits, budgets, approvals, Telegram / Slack / webhooks, license checks and the admin console.
+
+| 128 connections | 1 worker | 2 workers | 4 workers |
+|---|---|---|---|
+| A: HTTP enforce + hash-chained audit | **1,985 req/s**, p95 90.2 ms, p99 115.1 ms | **2,698 req/s** (1.36x), p95 65.3 ms, p99 76.7 ms | **2,724 req/s** (1.37x), p95 69.3 ms, p99 79.4 ms |
+| B: HTTP + wire DLP both ways | **1,323 req/s**, p95 148.1 ms, p99 167.8 ms | **1,650 req/s** (1.25x), p95 112.1 ms, p99 127.3 ms | **1,860 req/s** (1.41x), p95 106.1 ms, p99 124.6 ms |
+| MCP tools/call + tool pins + DLP | **2,198 req/s**, p95 73.1 ms, p99 84.9 ms | **3,228 req/s** (1.47x), p95 55.4 ms, p99 62.2 ms | **3,315 req/s** (1.51x), p95 60.4 ms, p99 69.8 ms |
+
+Medians of 3 rounds on the laptop described above, with the load generator and upstream on the same machine. Every request had one audit row, no secret leaked, and every hash chain verified. Run `npm run benchmark:cluster` to measure your own hardware. On this laptop two workers bring most of the gain. It has 2 fast and 8 slow cores, which the clients and the upstream also use, so further workers mostly land on slow ones. The primary was less than half busy with 4 workers. A server with more equal cores should gain more, but that has not been measured. At 32 connections, 2 or 4 workers brought between 0% and +50%.
+
+- **How many:** `auto` is half of the logical CPU cores, at least 2 and at most 4. On a single core it is 1: one ordinary process, on every plan. Ask for more by number, for example `--workers 8`. You can also set `MONT_WORKERS` or `"workers"` in `config.json`. The flag wins over the variable, which wins over the file.
+- **License:** more than one worker needs an active Pro or Agency license; the 7-day trial counts as Pro. Without one the gateway prints the reason and exits with code 1. It never falls back to one worker silently. `--workers 1`, the default, is free on every plan, never throttled, and runs without any cluster code. If a license ends while the cluster runs, it keeps running until the next restart.
+- **Same answers everywhere:** limits and budgets are counted in one place. When an admin locks the gateway down, changes rules, approves a tool or revokes a key, the change is confirmed after all workers have it. A worker that does not answer within one second gets it as soon as it is free. Files edited by hand, and changes made by another process on the same `logs.db`, are picked up within a fraction of a second.
+- **Fail-closed:** a worker forwards a request only after the primary has confirmed its audit row. If the primary is gone or takes longer than 4 seconds, the agent gets `503`.
+- **Crashes:** a worker that dies is replaced at once, and with growing pauses if it keeps dying. Requests it was working on lose their connection; tool calls it was holding for approval expire. If the primary dies, all workers stop.
+- **Health:** the dashboard header shows the workers. `GET /api/agent-admin/cluster` lists each one with its pid, state, restarts and audit rows, and `GET /metrics` has gauges.
+- **Connections** are handed to the workers in turn on every platform. `NODE_CLUSTER_SCHED_POLICY=none` leaves it to the operating system, which can leave a worker idle.
+- **Where:** `start` and `mcp-http`. `mcp-stdio` serves one client over one pipe and refuses more than one worker. Do not combine it with another process manager's cluster mode, such as pm2's.
 
 ---
 ## Feature & tier overview
@@ -175,6 +208,7 @@ Licenses are offline Ed25519 keys and nothing phones home. Every new install get
 | **Multi-Workspace** (one install, many client stores) | 1 workspace | 3 workspaces | 25 workspaces (or as licensed) |
 | **All-Clients Overview** dashboard | — | — | ✅ |
 | **Multi-workspace / per-client Telegram chat / Slack channel** approval routing | — | — (all workspaces use the main chat) | ✅ |
+| **[Multi-core cluster mode](#multi-core-cluster-mode-pro-and-agency)** (`--workers`) | 1 process, never throttled | ✅ | ✅ |
 | Agent API keys | 2 | 500 | 500 |
 | Team accounts (Admin / Read-only auditor), SSO header trust, Prometheus metrics, 7-day analytics | — | ✅ | ✅ |
 | Price | $0 | $30/mo or $250/yr | [montweel.com](https://montweel.com) |
@@ -490,7 +524,7 @@ Each **workspace** has its own rules, budgets, upstream URL, emergency switch, b
 
 ## Deploy with Docker
 
-The official image is **`ghcr.io/montweel/agent-gateway`** (`linux/amd64` and `linux/arm64`). Tags: `latest`, `<major>.<minor>` (e.g. `2.3`) and the exact version (e.g. `2.3.0`).
+The official image is **`ghcr.io/montweel/agent-gateway`** (`linux/amd64` and `linux/arm64`). Tags: `latest`, `<major>.<minor>` (e.g. `2.4`) and the exact version (e.g. `2.4.0`).
 
 Copy [`docker-compose.yml`](docker-compose.yml) next to your other services, then:
 
@@ -526,7 +560,7 @@ docker run -d --name mont --restart unless-stopped \
 
 To build locally, uncomment `build: .` in `docker-compose.yml` and run `docker compose up -d --build`, or run `docker build -t agent-gateway:dev .`.
 
-The image is a multi-stage build on Node 22 (Debian bookworm-slim, glibc, for the native `sqlite3` driver). It runs `node /app/dist/cli.js start --data-dir /data` under `tini`. In the container these are set: `HOST=0.0.0.0`, `PORT=8080`, `ADMIN_HOST=0.0.0.0`, `ADMIN_PORT=3000`, `NODE_ENV=production`. Limit exposure with the published ports, not these variables.
+The image is a multi-stage build on Node 22 (Debian trixie-slim, glibc, for the native `sqlite3` driver). It runs `node /app/dist/cli.js start --data-dir /data` under `tini`. In the container these are set: `HOST=0.0.0.0`, `PORT=8080`, `ADMIN_HOST=0.0.0.0`, `ADMIN_PORT=3000`, `NODE_ENV=production`. Limit exposure with the published ports, not these variables.
 
 **Releases:** pushing a `v*` git tag (for example `v2.1.0`) runs `.github/workflows/docker.yml`. It publishes `2.1.0`, `2.1` and `latest` to GHCR using the built-in `GITHUB_TOKEN`. You can also start it by hand from the Actions tab (*Run workflow*). Publishing a GitHub Release then runs `publish.yml` (npm, with provenance) and `mcp-registry.yml`. The second publishes [`server.json`](server.json) to the [Official MCP Registry](https://registry.modelcontextprotocol.io) as `io.github.montweel/agent-gateway-sdk`, using GitHub OIDC with no secrets. `npm version patch|minor|major` keeps `server.json` in step with `package.json` automatically.
 
@@ -551,6 +585,7 @@ The image is a multi-stage build on Node 22 (Debian bookworm-slim, glibc, for th
 | `SETUP_TOKEN` | First-boot setup key (create the owner from another machine) | random, printed at startup |
 | `ADMIN_TOKEN` / `VIEWER_TOKEN` | Static tokens for CI/CD and read-only automation | unset |
 | `MONT_LICENSE_KEY` | `MONT-V2.…` Pro / Agency key (or a v1 `MONT-…` Pro key) | unset |
+| `MONT_WORKERS` | (`start`, `mcp-http`) worker processes, a number or `auto`, same as `--workers`. More than 1 needs Pro or Agency | `1` |
 | `MONT_AGENT_KEY` | (`mcp-stdio`) the local client's `agk_…` agent key or `mws_…` workspace key | unset |
 
 **Audit settings** (`config.json`, or **Settings → Audit & PII Redaction**):
@@ -587,14 +622,14 @@ The image is a multi-stage build on Node 22 (Debian bookworm-slim, glibc, for th
 | Protection & alerts | `protection/summary`, `emergency`, `guards/usage`, `alerts/digest` |
 | Settings & setup | `config`, `setup`, `setup/presets`, `setup/presets/:id/apply`, `setup/test-notification`, `secrets/:field` |
 | Workspaces | `workspaces`, `workspaces/overview`, `workspaces/:slug`, `workspaces/:slug/rotate-key` |
-| License & metrics | `license`, `metrics` |
+| License & health | `license`, `metrics`, `cluster` |
 
 **CLI** (`npx agent-gateway-sdk <command>`, also installed as `mont-gateway`):
 
 | Command | Key options |
 |---|---|
-| `start` | `--target <url>`, `--port`, `--host`, `--admin-port`, `--admin-host`, `--data-dir` |
-| `mcp-http` | `--upstream <url>` (required), `--port` (8090), `--host`, `--path` (`/mcp`), `--wait-seconds` (300), `--workspace <slug>`, `--server-id <name>`, `--admin-port`, `--admin-host`, `--data-dir` |
+| `start` | `--target <url>`, `--port`, `--host`, `--admin-port`, `--admin-host`, `--data-dir`, `--workers <n\|auto>` |
+| `mcp-http` | `--upstream <url>` (required), `--port` (8090), `--host`, `--path` (`/mcp`), `--wait-seconds` (300), `--workspace <slug>`, `--server-id <name>`, `--admin-port`, `--admin-host`, `--data-dir`, `--workers <n\|auto>` |
 | `mcp-stdio` | `--wait-seconds`, `--admin-port` (skipped if busy), `--no-admin`, `--data-dir` (share it between sessions to share rules and approvals), `--workspace <slug>`, `--server-id <name>`, then `-- <server command>`. Stopping it (Ctrl+C, `SIGTERM`) also ends the server. If it is killed outright (`SIGKILL`, Task Manager), the operating system gives it no chance to: a server that ignores its closed stdin then keeps running and must be ended by hand |
 | `tools` | `list`, `diff <server-id> <tool>` or `approve <server-id> <tool> --hash <hash>`, with `--data-dir` |
 | `--version`, `help` | |
@@ -613,9 +648,9 @@ npm run keygen -- verify MONT-V2.eyJ2Ijoy...
 ```bash
 npm install && npm --prefix dashboard install
 npm run typecheck      # gateway + tools
-npm test               # 14 files, 267 tests: fail-closed chaos, v1.2, v1.3 shop kit, v2.0 enterprise, owner UX,
+npm test               # 16 files, 304 tests: fail-closed chaos, v1.2, v1.3 shop kit, v2.0 enterprise, owner UX,
                        # audit trail, compliance, secret masking, license gating, Community phone approvals,
-                       # monitor mode, tool pinning, wire redaction, shared database
+                       # monitor mode, tool pinning, wire redaction, shared database, cluster mode, audit writer
 npm run check:server-json   # server.json (MCP Registry) matches package.json
 npm run build:all      # dist/ + dashboard/dist/
 npm run dev            # gateway with reload; dashboard: npm --prefix dashboard run dev

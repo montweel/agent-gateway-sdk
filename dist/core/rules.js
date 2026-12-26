@@ -80,7 +80,8 @@ function parseRulesObject(raw) {
     }
     return rules;
 }
-function createRulesStore(rulesPath) {
+/** `recheckMs`: see createFileCache. */
+function createRulesStore(rulesPath, recheckMs = 0) {
     const cache = (0, fileCache_1.createFileCache)(rulesPath, (text) => {
         if (text === null)
             return {};
@@ -91,7 +92,7 @@ function createRulesStore(rulesPath) {
             console.error("Could not read rules.json, treating all paths as blocked:", err);
             return {};
         }
-    });
+    }, recheckMs);
     // Patterns are compiled once per rules.json version (the cache hands back the same object until it changes).
     let compiledFor = null;
     let patterns = [];
@@ -117,6 +118,7 @@ function createRulesStore(rulesPath) {
             (0, utils_1.writeJsonAtomic)(rulesPath, rules);
             cache.invalidate();
         },
+        invalidate: () => cache.invalidate(),
     };
 }
 /** Compiles patterns for an arbitrary rules object (presets preview / tests). */

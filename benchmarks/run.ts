@@ -13,7 +13,7 @@ import crypto from "crypto";
 import fs from "fs";
 import os from "os";
 import path from "path";
-import { DIST, ROOT, Reader, UNSEALED, WORK, allow, cleanup, dataDir, describeVerify, readAudit, sleep, startGateway, startStub, waitFor } from "./lib";
+import { ROOT, Reader, UNSEALED, WORK, allow, checkDist, cleanup, dataDir, describeVerify, readAudit, sleep, startGateway, startStub, waitFor } from "./lib";
 import type { Gateway, StubReport } from "./lib";
 import * as load from "./load";
 import type { Shot, StepResult } from "./load";
@@ -272,18 +272,6 @@ function report(baseline: StepResult[], workloads: Workload[], chaos: Outcome[],
 }
 
 // ---------------------------------------------------------------------------
-/** The benchmark measures dist/, so dist/ must be what src/ compiles to. Compiled in the temp folder. */
-function checkDist(): void {
-  const fresh = path.join(WORK, "fresh");
-  execFileSync(process.execPath, [path.join(ROOT, "node_modules", "typescript", "bin", "tsc"), "-p", ROOT, "--outDir", fresh], { stdio: ["ignore", process.stderr, process.stderr] });
-  const read = (f: string): string => fs.readFileSync(f, "utf8").replace(/\r\n/g, "\n");
-  for (const rel of fs.readdirSync(fresh, { recursive: true, encoding: "utf8" })) {
-    if (!rel.endsWith(".js")) continue;
-    const built = path.join(DIST, rel);
-    if (!fs.existsSync(built) || read(built) !== read(path.join(fresh, rel))) throw new Error(`dist/${rel} is out of date. Run "npm run build" first.`);
-  }
-}
-
 /** Fingerprint of the files the benchmark must never touch. */
 function fingerprint(): string {
   const files = ["logs.db", "logs.db-wal", "config.json", "rules.json", "mont-state.json"].map((f) => path.join(ROOT, f)).concat(path.join(os.homedir(), ".montweel", "anchor.json"));

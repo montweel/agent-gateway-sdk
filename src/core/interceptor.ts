@@ -378,9 +378,10 @@ export function createInterceptor(ctx: GatewayContext): RequestHandler {
           const ruleLimit = matched?.rule.rateLimit;
           const customLimit = typeof ruleLimit === "number" && ruleLimit > 0 ? ruleLimit : null;
           const effectiveLimit = customLimit ?? config.rateLimitPerMinute;
-          const rate = customLimit
-            ? ctx.limiters.checkRateLimit(rawIp, customLimit, scopedRuleKey(workspace.id, matched!.key))
-            : ctx.limiters.checkRateLimit(rawIp, config.rateLimitPerMinute);
+          const counted = customLimit
+            ? ctx.shared.checkRateLimit(rawIp, customLimit, scopedRuleKey(workspace.id, matched!.key))
+            : ctx.shared.checkRateLimit(rawIp, config.rateLimitPerMinute);
+          const rate = counted instanceof Promise ? await timed(counted, "rate limit") : counted;
           const sendLimited = (): void => {
             // One log row per client per window, not one per rejected request.
             if (rate.firstLimited) {

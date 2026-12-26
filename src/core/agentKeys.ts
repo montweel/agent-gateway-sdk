@@ -18,6 +18,8 @@ export interface AgentKeyStore {
   /** Creates a key. The raw value is returned once and only its SHA-256 is stored. */
   create(name: string): Promise<{ id: number; name: string; key: string; keyPrefix: string; createdAt: string }>;
   remove(id: number): Promise<boolean>;
+  /** Forget verified keys (another process created or revoked one). */
+  invalidate(): void;
 }
 
 const CACHE_TTL_MS = 30_000;
@@ -27,6 +29,7 @@ export function createAgentKeyStore(db: Db): AgentKeyStore {
   // Keeps the per-request cost at a Map lookup instead of a DB read, and
   // limits last_used_at writes to once a minute per key.
   const cache = new Map<string, { info: AgentKeyInfo; checkedAt: number; lastWrite: number }>();
+  let generation = 0; // a lookup that began before invalidate() must not be cached after it
 
   function extract(req: Request): string | undefined {
     const header = req.get(AGENT_KEY_HEADER)?.trim();
@@ -55,13 +58,14 @@ export function createAgentKeyStore(db: Db): AgentKeyStore {
       return hit.info;
     }
 
+    const gen = generation;
     const row = await db.get<AgentKeyRow>("SELECT * FROM agent_keys WHERE key_hash = ?", [hash]);
     if (!row) {
       cache.delete(hash);
       return null;
     }
     const info: AgentKeyInfo = { id: row.id, name: row.name };
-    cache.set(hash, { info, checkedAt: now, lastWrite: now });
+    if (gen === generation) cache.set(hash, { info, checkedAt: now, lastWrite: now });
     void db
       .run("UPDATE agent_keys SET last_used_at = ? WHERE id = ?", [new Date(now).toISOString(), row.id])
       .catch(() => undefined);
@@ -92,9 +96,14 @@ export function createAgentKeyStore(db: Db): AgentKeyStore {
 
   async function remove(id: number): Promise<boolean> {
     const result = await db.run("DELETE FROM agent_keys WHERE id = ?", [id]);
-    cache.clear(); // a revoked key must stop working immediately
+    invalidate(); // a revoked key must stop working immediately
     return result.changes > 0;
   }
 
-  return { extract, verify, list, create, remove };
+  function invalidate(): void {
+    generation += 1;
+    cache.clear();
+  }
+
+  return { extract, verify, list, create, remove, invalidate };
 }

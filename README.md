@@ -558,7 +558,7 @@ docker run -d --name mont --restart unless-stopped \
 
 To build locally, uncomment `build: .` in `docker-compose.yml` and run `docker compose up -d --build`, or run `docker build -t agent-gateway:dev .`.
 
-The image is a multi-stage build on Node 22 (Debian bookworm-slim, glibc, for the native `sqlite3` driver). It runs `node /app/dist/cli.js start --data-dir /data` under `tini`. In the container these are set: `HOST=0.0.0.0`, `PORT=8080`, `ADMIN_HOST=0.0.0.0`, `ADMIN_PORT=3000`, `NODE_ENV=production`. Limit exposure with the published ports, not these variables.
+The image is a multi-stage build on Node 22 (Debian trixie-slim, glibc, for the native `sqlite3` driver). It runs `node /app/dist/cli.js start --data-dir /data` under `tini`. In the container these are set: `HOST=0.0.0.0`, `PORT=8080`, `ADMIN_HOST=0.0.0.0`, `ADMIN_PORT=3000`, `NODE_ENV=production`. Limit exposure with the published ports, not these variables.
 
 **Releases:** pushing a `v*` git tag (for example `v2.1.0`) runs `.github/workflows/docker.yml`. It publishes `2.1.0`, `2.1` and `latest` to GHCR using the built-in `GITHUB_TOKEN`. You can also start it by hand from the Actions tab (*Run workflow*). Publishing a GitHub Release then runs `publish.yml` (npm, with provenance) and `mcp-registry.yml`. The second publishes [`server.json`](server.json) to the [Official MCP Registry](https://registry.modelcontextprotocol.io) as `io.github.montweel/agent-gateway-sdk`, using GitHub OIDC with no secrets. `npm version patch|minor|major` keeps `server.json` in step with `package.json` automatically.
 

@@ -19,6 +19,10 @@
 - **Much lower tail latency when processes share a `logs.db`.** In a burst from 4 processes, the worst p99 fell from 736 to 237 ms (medians of 3 runs; up to 6x lower in a single run) and combined throughput rose from 1,415 to 2,315 req/s.
 - **The dashboard header fits narrow windows.**
 
+### Fixed
+
+- **The Docker image starts again.** The `sqlite3` addon needs glibc 2.38, but the image was based on Debian bookworm (glibc 2.36), so the v2.3.0 container stopped at once with `GLIBC_2.38 not found`. The image is now based on Debian trixie, still with Node 22, and its build fails if the addon cannot be loaded.
+
 ## v2.3.0
 
 ### Before you upgrade

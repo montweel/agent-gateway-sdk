@@ -43,6 +43,8 @@ Every decision is **fail-closed**. A request reaches your API only after every c
 
 Requires **Node.js 20.17+** (or [Docker](#deploy-with-docker)).
 
+> **Linux:** the prebuilt binary of `sqlite3` 6.0.1 needs **glibc 2.38 or newer** (Debian 13+, Ubuntu 24.04+). On older distros such as Debian 12 or Ubuntu 22.04 it fails with `GLIBC_2.38 not found`: run `npm rebuild sqlite3 --build-from-source` after installing (needs Python 3, `make` and a C++ compiler), or use the [official Docker image](#deploy-with-docker).
+
 ### (a) Express middleware: inside your Node.js app
 
 ```bash

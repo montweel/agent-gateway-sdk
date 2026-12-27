@@ -11,7 +11,10 @@
  */
 import { after, describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { testLicense } from "./testLicense";
+import crypto from "crypto";
+import fs from "fs";
+import path from "path";
+import { TEST_PRIVATE_KEY, testLicense } from "./testLicense";
 import { ADMIN_TOKEN, makeHarness, postJson, runCleanups, sleep, sqliteGet, waitFor } from "./helpers";
 
 after(runCleanups);
@@ -125,6 +128,75 @@ describe("Pro gates: 402 Payment Required on Community, open with a valid Pro ke
     const h = await communityHarness();
     assert.equal((await h.admin("POST", "/license", { licenseKey: "MONT-V2.abc.def" })).status, 400);
     assert.equal((await raw(h.base, "/audit/export-pack")).status, 402);
+  });
+});
+
+describe("Activating a key: checked before anything is stored", () => {
+  const DAY = 24 * 3600_000;
+  /** A free 90-day trial key as montweel.com issues it (v1 format, trial: true). */
+  function trialKey(email: string, exp = Date.now() + 90 * DAY): string {
+    const payload = Buffer.from(JSON.stringify({ org: "Acme", email, tier: "PRO", trial: true, iat: exp - 90 * DAY, exp })).toString("base64url");
+    return `MONT-${payload}.${crypto.sign(null, Buffer.from(payload), TEST_PRIVATE_KEY).toString("base64url")}`;
+  }
+  const storedKey = (dir: string): unknown => JSON.parse(fs.readFileSync(path.join(dir, "mont-state.json"), "utf8")).licenseKey;
+
+  test("a second trial key, an expired key and a forged key are refused with the reason and keep the working license", async () => {
+    const h = await communityHarness();
+    const first = trialKey("first@example.com");
+    const activated = await h.admin("POST", "/license", { licenseKey: first });
+    assert.deepEqual([activated.status, activated.data.tier, activated.data.valid], [200, "PRO", true]);
+
+    for (const [key, why] of [
+      [trialKey("second@example.com"), /already used its free 90-day trial key/],
+      [trialKey("first@example.com", Date.now() - DAY), /has expired/],
+      [`${first.slice(0, -4)}AAAA`, /signature is not valid/],
+    ] as const) {
+      const refused = await h.admin("POST", "/license", { licenseKey: key });
+      assert.equal(refused.status, 400);
+      assert.match(refused.data.message, why);
+      const now = (await h.admin("GET", "/license")).data;
+      assert.deepEqual([now.tier, now.valid, now.email], ["PRO", true, "first@example.com"]);
+      assert.equal(storedKey(h.dir), first);
+      assert.equal((await sqliteGet<{ value: string }>(h.dbPath, "SELECT value FROM system_settings WHERE key = 'license_key'"))?.value, first);
+    }
+    // The first key may always be entered again, and a paid key replaces it.
+    assert.equal((await h.admin("POST", "/license", { licenseKey: first })).status, 200);
+    assert.equal((await h.admin("POST", "/license", { licenseKey: testLicense("AGENCY") })).data.tier, "AGENCY");
+  });
+
+  test("a refused trial key that is already configured is not reported as expired", async () => {
+    const h = await communityHarness();
+    assert.equal((await h.admin("POST", "/license", { licenseKey: trialKey("first@example.com") })).status, 200);
+    process.env.MONT_LICENSE_KEY = trialKey("second@example.com");
+    try {
+      await h.admin("DELETE", "/license");
+      const st = (await h.admin("GET", "/license")).data;
+      assert.deepEqual([st.tier, st.valid, st.expired, st.source], ["COMMUNITY", false, false, "ENV"]);
+      assert.match(st.reason, /already used its free 90-day trial key/);
+    } finally {
+      delete process.env.MONT_LICENSE_KEY;
+    }
+  });
+
+  test("simulate-trial-expiry does not exist outside NODE_ENV=test", async () => {
+    try {
+      for (const env of [undefined, "production", "development"]) {
+        if (env === undefined) delete process.env.NODE_ENV;
+        else process.env.NODE_ENV = env;
+        const h = await makeHarness({ license: null });
+        const before = (await h.admin("GET", "/license")).data;
+        const unknown = await h.admin("POST", "/license/no-such-route");
+        assert.ok(unknown.status === 403 || unknown.status === 404, `${unknown.status}`);
+        for (const state of ["active", "expired"]) {
+          const res = await h.admin("POST", `/license/simulate-trial-expiry?state=${state}`);
+          assert.equal(res.status, unknown.status, `NODE_ENV=${env}: must answer like a route that never existed`);
+        }
+        const after = (await h.admin("GET", "/license")).data;
+        assert.deepEqual([after.tier, after.isTrial, after.expired, after.expiresAt], [before.tier, before.isTrial, before.expired, before.expiresAt]);
+      }
+    } finally {
+      process.env.NODE_ENV = "test";
+    }
   });
 });
 

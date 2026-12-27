@@ -21,6 +21,11 @@ export function formatBucketLabel(isoTime: string, windowType: string): string {
   return d.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: false })
 }
 
+/** Audit detail for display. Rows written before v2.4.1 can read "rule [rule DELETE /api/x]". */
+export function formatAuditDetail(detail: string): string {
+  return detail.replace(/^(mcp )?rule \[rule (.+)\]$/, '$1rule $2')
+}
+
 export function prettyJson(text: string | null): string | null {
   if (!text) return null
   try {

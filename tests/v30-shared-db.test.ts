@@ -533,6 +533,45 @@ async function freePort(): Promise<number> {
   return port;
 }
 
+describe("command line", () => {
+  test("every subcommand answers --help and -h with its own usage and exit code 0, and starts nothing", async () => {
+    for (const [args, expected] of [
+      [["start", "--help"], /Usage: agent-gateway-sdk start [\s\S]*--target <url>/],
+      [["start", "--port", "1", "-h"], /--target <url>/],
+      [["mcp-http", "--help"], /Usage: agent-gateway-sdk mcp-http [\s\S]*--upstream <url>/],
+      [["mcp-stdio", "--help"], /Usage: agent-gateway-sdk mcp-stdio [\s\S]*--no-admin/],
+      [["tools", "--help"], /Usage: agent-gateway-sdk tools list[\s\S]*tools approve/],
+    ] as const) {
+      const dir = tempDir();
+      const c = cli(dir, [...args]);
+      assert.equal(await c.exit, 0, c.output());
+      assert.match(c.output(), expected);
+      assert.doesNotMatch(c.output(), /Unknown option/);
+      assert.deepEqual(fs.readdirSync(dir), []);
+      removeDir(dir);
+    }
+  });
+
+  test("--help after -- belongs to the MCP server's command", async () => {
+    const dir = tempDir();
+    onCleanup(async () => removeDir(dir));
+    const c = cli(dir, ["mcp-stdio", "--no-admin", "--data-dir", dir, "--", "node", "--help"]);
+    await c.exit;
+    assert.doesNotMatch(c.output(), /Usage: agent-gateway-sdk/);
+  });
+
+  test("start --target refuses to overwrite a config.json it cannot read", async () => {
+    const dir = tempDir();
+    onCleanup(async () => removeDir(dir));
+    const file = path.join(dir, "config.json");
+    fs.writeFileSync(file, '{ "requireAgentApiKey": true, }');
+    const c = cli(dir, ["start", "--data-dir", dir, "--target", "http://127.0.0.1:9", "--port", String(await freePort()), "--admin-port", String(await freePort())]);
+    assert.equal(await c.exit, 1);
+    assert.match(c.output(), /CONFIG ERROR[\s\S]*so it was not changed/);
+    assert.equal(fs.readFileSync(file, "utf8"), '{ "requireAgentApiKey": true, }');
+  });
+});
+
 describe("a database that cannot be opened", () => {
   function unopenable(): string {
     const dir = tempDir();

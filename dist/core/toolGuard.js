@@ -202,7 +202,7 @@ function createMcpGuard(ctx) {
                     userAgent: caller.userAgent,
                     redaction: found?.record,
                     detail: would
-                        ? `mcp ${why}${entry ? ` [rule ${entry.key}]` : ""}`
+                        ? `mcp ${entry ? (0, utils_1.ruleDetail)(why, entry.key) : why}`
                         : pin.shadow
                             ? `mcp shadow: would have blocked (tool-poisoning): ${pin.shadow.reason}${note}`
                             : shadow

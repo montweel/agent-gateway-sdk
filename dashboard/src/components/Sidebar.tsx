@@ -3,19 +3,15 @@ import { BarChart3, Inbox, ScrollText, Settings, ShieldCheck, Users, Wand2, Wren
 import type { AuthUser, LicenseStatus, Tab } from '../lib/types'
 import { MontLogo } from './MontLogo'
 
-/** Footer badge: trial countdown, active key, or an expired warning. Every state opens the license card. */
+/** Footer badge: trial countdown, active key, or the free Community plan. Every state opens the license card. */
 function LicenseBadge({ license, onOpen }: { license: LicenseStatus | null; onOpen: () => void }) {
   if (!license) return <span className="text-[11px] text-slate-500">Mont</span>
 
   let tone = 'border-slate-700 bg-slate-800/60 text-slate-300 hover:bg-slate-800'
-  let title = 'Community Edition'
-  let subtitle: string | null = 'Get free 90-day key ↗'
+  let title = 'Community · Free Forever'
+  let subtitle: string | null = 'Activate a 90-day trial or upgrade ↗'
 
-  if (license.expired) {
-    tone = 'border-amber-500/40 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20'
-    title = 'Pro Expired · Free 90-day key ↗'
-    subtitle = null
-  } else if (license.tier === 'PRO' && license.isTrial) {
+  if (license.tier === 'PRO' && license.isTrial) {
     tone = 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20'
     title = `Pro Trial · ${license.daysRemaining ?? 0}d left`
     subtitle = 'Get free 90-day key ↗'

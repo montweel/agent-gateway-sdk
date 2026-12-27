@@ -51,7 +51,7 @@ function LicenseExpiredBanner({ license, onOpen }: { license: LicenseStatus; onO
         </a>{' '}
         — no credit card or payment required. You can also{' '}
         <button type="button" onClick={onOpen} className="font-semibold underline hover:text-amber-700">
-          paste your key in Settings
+          paste your key in Settings &amp; Discovery
         </button>
         .
       </div>

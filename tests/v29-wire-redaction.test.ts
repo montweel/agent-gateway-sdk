@@ -265,6 +265,52 @@ describe("Configuration", () => {
     assert.equal(store.load().redaction.enabled, false);
   });
 
+  test("a malformed config.json is reported loudly, without quoting it, and is never overwritten", async (t) => {
+    const printed = t.mock.method(console, "error", () => undefined);
+    const dir = tempDir();
+    onCleanup(async () => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+    const file = path.join(dir, "config.json");
+    for (const [text, problem] of [
+      ['{ "requireAgentApiKey": true "adminToken": "hunter2-admin" }', /Problem: .*JSON/],
+      ['{ "adminToken": hunter2-admin }', /Problem: Unexpected token/],
+      ["[]", /must contain one JSON object/],
+    ] as const) {
+      printed.mock.resetCalls();
+      fs.writeFileSync(file, text);
+      const store = createConfigStore(file, {});
+      const cfg = store.load();
+      assert.equal(cfg.redaction.enabled, true, "in-flight redaction fails safe");
+      const out = printed.mock.calls.map((c) => c.arguments.join(" ")).join("\n");
+      assert.match(out, /CONFIG ERROR: config\.json is not valid JSON/);
+      assert.ok(out.includes(file));
+      assert.match(out, problem);
+      assert.ok(!out.includes("hunter2"), out);
+      assert.throws(() => store.save({ ...cfg, targetUrl: "http://127.0.0.1:1" }), /not valid JSON, so it was not changed/);
+      assert.equal(fs.readFileSync(file, "utf8"), text);
+    }
+
+    // A gateway starts with it (default deny stays), and says so at startup.
+    printed.mock.resetCalls();
+    fs.writeFileSync(file, "{ broken");
+    const h = await makeHarness({ rules: { "POST /api/x": { mode: "ALLOW", description: "" } }, dir });
+    assert.match(printed.mock.calls.map((c) => c.arguments.join(" ")).join("\n"), /CONFIG ERROR/);
+    assert.equal((await postJson(`${h.base}/api/other`, {})).status, 403);
+    await h.close();
+  });
+
+  test("POST /config can switch on request scanning alone (the dashboard's Request Secret Guard)", async () => {
+    const h = await makeHarness({ rules: { "POST /api/x": { mode: "ALLOW", description: "" } } });
+    const set = (redaction: unknown) => h.admin("POST", "/config", { redaction });
+    assert.equal((await set({ enabled: true, directions: { outbound: true, inbound: false }, action: "redact" })).status, 200);
+    assert.equal((await postJson(`${h.base}/api/x`, { k: AWS })).status, 200);
+    assert.deepEqual(h.hits[0].body, { k: "[REDACTED:AWS_ACCESS_KEY]" });
+    assert.equal((await set({ enabled: true, directions: { outbound: true, inbound: false }, action: "block" })).status, 200);
+    assert.equal((await postJson(`${h.base}/api/x`, { k: AWS })).status, 403);
+    assert.equal((await set({ enabled: false, action: "block" })).status, 200);
+    assert.equal((await postJson(`${h.base}/api/x`, { k: AWS })).status, 200);
+    assert.deepEqual(h.hits[1].body, { k: AWS });
+  });
+
   test("POST /config validates, keeps omitted keys and only writes the section when it changed", async () => {
     const h = await makeHarness({ rules: {} });
     const saved = () => JSON.parse(fs.readFileSync(path.join(h.dir, "config.json"), "utf8"));

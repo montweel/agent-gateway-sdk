@@ -2,6 +2,10 @@
 
 These terms apply to the Mont SDK, Gateway and Dashboard (Community Edition and Commercial/Pro License) published by Montweel (montweel.com).
 
+**Source license.** The source code of the Mont SDK, Gateway and Dashboard is licensed under the **Elastic License 2.0 ("ELv2")**, reproduced in the [LICENSE](./LICENSE) file. ELv2 governs your rights to use, copy, modify and distribute that code. These terms apply alongside it, as described in Section 12.
+
+**Community Edition.** Under ELv2 you may use the Community Edition free of charge and without a license key, including in production and for commercial purposes. As ELv2 states, you may not provide the software to third parties as a hosted or managed service that gives them access to a substantial set of its features, and you may not move, change, disable or circumvent its license key functionality. Pro and Agency features require a valid license key.
+
 ## 1. "AS-IS" & "AS-AVAILABLE" Software Disclaimer
 
 The Mont SDK, Gateway and Dashboard are self-hosted software tools provided strictly "AS IS" and "AS AVAILABLE" without warranties of any kind, whether express, implied or statutory, including merchantability, fitness for a particular purpose, or non-infringement.
@@ -28,7 +32,7 @@ In any jurisdiction where liability cannot be completely excluded, total cumulat
 
 ## 7. Intellectual Property Rights
 
-All copyrights, trademarks, trade secrets, patents and other intellectual property rights in the Mont SDK, Gateway, Dashboard and the Mont name and logo remain the exclusive property of Montweel. No rights are granted except the limited right to use the software under these terms and your applicable license.
+All copyrights, trademarks, trade secrets, patents and other intellectual property rights in the Mont SDK, Gateway, Dashboard and the Mont name and logo remain the exclusive property of Montweel. No rights are granted except those granted by the Elastic License 2.0, these terms and your applicable commercial license.
 
 ## 8. Open-Source & Third-Party Attribution
 
@@ -46,6 +50,22 @@ These terms are governed by the laws of India. The courts at Pune, Maharashtra, 
 
 If any provision of these terms is found invalid or unenforceable by a court of competent jurisdiction, the remaining provisions shall remain in full force and effect.
 
-## 12. Entire Agreement
+## 12. Precedence of the Elastic License 2.0
 
-These terms constitute the entire agreement between you and Montweel regarding the software and supersede all prior understandings on that subject.
+Nothing in these terms narrows, limits or contradicts the permissions granted to you under the Elastic License 2.0 for the licensed source code. If these terms and the Elastic License 2.0 conflict regarding that source code, the Elastic License 2.0 prevails.
+
+## 13. Agency Tier: Managed-Client Authorization
+
+While you hold an active Agency license, Montweel authorizes you to deploy, host and manage the software on behalf of your own clients, with a separate, isolated workspace for each client and within the number of workspaces your license covers. You may give each client access to its own workspace as part of the services you provide to that client.
+
+This authorization is an additional permission from the licensor and an exception to the restriction in the Elastic License 2.0 (and in these terms) on providing the software to third parties as a hosted or managed service. It does not permit you to:
+
+- offer the software itself to the general public as a self-service or multi-tenant SaaS product;
+- resell, sublicense or share your license key; or
+- circumvent the license key functionality.
+
+The authorization ends when your Agency license expires or is terminated.
+
+## 14. Entire Agreement
+
+These terms, together with the Elastic License 2.0 and any commercial license you hold, constitute the entire agreement between you and Montweel regarding the software and supersede all prior understandings on that subject.

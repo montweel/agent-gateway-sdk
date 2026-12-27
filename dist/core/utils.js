@@ -3,7 +3,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.HIGH_RISK_FIELDS = exports.DbTimeoutError = exports.MAX_RULE_RATE_LIMIT = exports.PRO_REQUIRED_MESSAGE = exports.UPGRADE_URL = void 0;
+exports.HIGH_RISK_FIELDS = exports.DbTimeoutError = exports.MAX_RULE_RATE_LIMIT = exports.PRO_REQUIRED_MESSAGE = exports.UPGRADE_URL = exports.ruleDetail = void 0;
 exports.sendError = sendError;
 exports.sendProRequired = sendProRequired;
 exports.sendCaughtError = sendCaughtError;
@@ -36,6 +36,9 @@ const policyMode_1 = require("./policyMode");
 function sendError(res, status, error, message, extra) {
     res.status(status).json({ error, message, ...extra });
 }
+/** Audit detail of a request decided by `why` under rule `key`: "rule POST /api/x" or "tier:small [rule POST /api/x]". */
+const ruleDetail = (why, key) => (why === "rule" ? `rule ${key}` : `${why} [rule ${key}]`);
+exports.ruleDetail = ruleDetail;
 exports.UPGRADE_URL = "https://montweel.com/#license-renewal";
 exports.PRO_REQUIRED_MESSAGE = "Pro feature — claim your free 90-day trial key (no payment card required) or upgrade at https://montweel.com";
 /**

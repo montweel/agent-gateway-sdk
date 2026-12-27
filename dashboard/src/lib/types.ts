@@ -264,6 +264,7 @@ export interface LicenseFeatures {
 
 export interface LicenseStatus {
   valid: boolean
+  /** The key or trial ran out. False when a key was refused for another reason (see `reason`). */
   expired: boolean
   isTrial: boolean
   tier: LicenseTier
@@ -444,6 +445,15 @@ export interface GatewayConfig {
   ssoRoleHeader?: string
   /** Compliance audit trail (config.json "audit"). */
   audit?: AuditConfig
+  redaction?: RedactionSettings
+}
+
+/** In-flight redaction (config.json "redaction"), the part the dashboard edits. */
+export interface RedactionSettings {
+  enabled: boolean
+  /** outbound = agent to API (requests), inbound = API to agent (responses). */
+  directions: { outbound: boolean; inbound: boolean }
+  action: 'redact' | 'block' | 'monitor'
 }
 
 export interface AuditConfig {

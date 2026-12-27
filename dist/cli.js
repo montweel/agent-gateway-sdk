@@ -42,6 +42,62 @@ function packageVersion() {
         return "unknown";
     }
 }
+const POLICY_HELP = `Policy mode (start, mcp-http and mcp-stdio):
+  --monitor            MONITOR MODE (dry run): evaluate and log every rule, budget and rate limit, but
+                       forward the request. Default-deny and rule blocks are BYPASSED. Lockdown,
+                       approval-only mode, blocked callers and agent keys are still enforced.
+  MONT_MODE            "monitor" or "enforce" (overrides "mode" in config.json; --monitor wins)`;
+const CLUSTER_HELP = `Multi-core cluster mode (start and mcp-http; Pro and Agency):
+  --workers <n|auto>   worker processes that serve agents on the same port (default 1, at most ${workers_1.MAX_WORKERS}).
+                       "auto" = half of the CPU cores, from 2 to ${workers_1.MAX_AUTO_WORKERS} (1 on a single core).
+                       With 2 or more, one more process owns logs.db, approvals and the admin console.
+  MONT_WORKERS         the same, as an environment variable (or "workers" in config.json; the flag wins)`;
+const MCP_HTTP_HELP = `Options for mcp-http:
+  --upstream <url>     the real MCP endpoint, e.g. http://127.0.0.1:9000/mcp
+  --port <n>           proxy port (default 8090); clients connect to http://<host>:<port><path>
+  --host <addr>        bind address (default 127.0.0.1)
+  --path <p>           endpoint path (default /mcp)
+  --wait-seconds <n>   how long a tool call needing approval is held (default 300)
+  --workspace <slug>   default workspace for calls that do not name one (header x-mont-workspace,
+                       a mws_ key, or the /w/<slug><path> endpoint)
+  --server-id <id>     name to pin this server's tools under (default: derived from --upstream)
+  --admin-port, --admin-host, --data-dir   as for start
+  Legacy MCP clients (HTTP+SSE, 2024-11-05) connect to http://<host>:<port><path>/sse`;
+const MCP_STDIO_HELP = `Options for mcp-stdio:
+  --wait-seconds <n>   how long a tool call needing approval is held (default 300)
+  --admin-port <n>     admin console port (default 3000; skipped if busy, e.g. a second session)
+  --no-admin           do not start the admin console
+  --data-dir <dir>     as for start (share it between sessions to share rules and approvals)
+  --workspace <slug>   the client workspace these tool calls belong to (rules, budgets, approvals)
+  --server-id <id>     name to pin this server's tools under (default: derived from the command and its
+                       arguments; set it to keep the pins when those change)
+  MONT_AGENT_KEY       optional agent key (agk_...) or workspace key (mws_...) identifying this client
+  Tool rules use the MCP method: "MCP /api/mcp/tools/<tool name>" (wildcards allowed).`;
+const TOOLS_HELP = `Reviewing MCP tools (works while the gateway runs):
+  tools list                                     every pinned tool: status, hash and findings
+  tools diff <server-id> <tool>                  what changed since the definition was approved
+  tools approve <server-id> <tool> --hash <h>    trust exactly the definition with this hash (12+ characters)
+  --data-dir <dir>                               the gateway's data folder (default: current folder)`;
+const START_HELP = `Options for start:
+  --target <url>       upstream API to protect (saved to config.json), e.g. https://api.mystore.com
+                       (default: UPSTREAM_URL env; if neither is set, the Setup tab value is kept)
+  --port <n>           proxy port (default: PORT env, then the Setup tab value, then ${DEFAULT_PROXY_PORT})
+  --host <addr>        proxy bind address (default: HOST env or 127.0.0.1; use 0.0.0.0 to expose it)
+  --admin-port <n>     admin console port (default: ADMIN_PORT env or ${DEFAULT_ADMIN_PORT})
+  --admin-host <addr>  admin console bind address (default: ADMIN_HOST env or 127.0.0.1)
+  --data-dir <dir>     folder for rules.json, config.json and logs.db (default: current folder)`;
+/** What \`<command> --help\` prints. */
+const COMMAND_HELP = new Map([
+    ["start", ["Usage: agent-gateway-sdk start [options]", START_HELP, POLICY_HELP, CLUSTER_HELP].join("\n\n")],
+    ["mcp-http", ["Usage: agent-gateway-sdk mcp-http --upstream <url> [options]", MCP_HTTP_HELP, POLICY_HELP, CLUSTER_HELP].join("\n\n")],
+    ["mcp-stdio", ["Usage: agent-gateway-sdk mcp-stdio [options] -- <command> [args...]", MCP_STDIO_HELP, POLICY_HELP].join("\n\n")],
+    ["tools", [toolsCli_1.TOOLS_USAGE, TOOLS_HELP].join("\n\n")],
+]);
+/** --help or -h among our own arguments. After "--" they belong to the MCP server's command. */
+function wantsHelp(argv) {
+    const sep = argv.indexOf("--");
+    return (sep === -1 ? argv : argv.slice(0, sep)).some((a) => a === "--help" || a === "-h");
+}
 function usage() {
     return `Mont Agent Gateway ${packageVersion()}
 
@@ -53,58 +109,20 @@ Usage:
                                         guard a local stdio MCP server (use as the command in your MCP client)
   agent-gateway-sdk tools <list|diff|approve> [options]
                                         review MCP tool definitions (pinning, rug-pull and poisoning detection)
-  agent-gateway-sdk help                show this help
+  agent-gateway-sdk help                show this help (<command> --help shows one command's options)
   agent-gateway-sdk --version
 
-Policy mode (start, mcp-http and mcp-stdio):
-  --monitor            MONITOR MODE (dry run): evaluate and log every rule, budget and rate limit, but
-                       forward the request. Default-deny and rule blocks are BYPASSED. Lockdown,
-                       approval-only mode, blocked callers and agent keys are still enforced.
-  MONT_MODE            "monitor" or "enforce" (overrides "mode" in config.json; --monitor wins)
+${POLICY_HELP}
 
-Multi-core cluster mode (start and mcp-http; Pro and Agency):
-  --workers <n|auto>   worker processes that serve agents on the same port (default 1, at most ${workers_1.MAX_WORKERS}).
-                       "auto" = half of the CPU cores, from 2 to ${workers_1.MAX_AUTO_WORKERS} (1 on a single core).
-                       With 2 or more, one more process owns logs.db, approvals and the admin console.
-  MONT_WORKERS         the same, as an environment variable (or "workers" in config.json; the flag wins)
+${CLUSTER_HELP}
 
-Options for mcp-http:
-  --upstream <url>     the real MCP endpoint, e.g. http://127.0.0.1:9000/mcp
-  --port <n>           proxy port (default 8090); clients connect to http://<host>:<port><path>
-  --host <addr>        bind address (default 127.0.0.1)
-  --path <p>           endpoint path (default /mcp)
-  --wait-seconds <n>   how long a tool call needing approval is held (default 300)
-  --workspace <slug>   default workspace for calls that do not name one (header x-mont-workspace,
-                       a mws_ key, or the /w/<slug><path> endpoint)
-  --server-id <id>     name to pin this server's tools under (default: derived from --upstream)
-  --admin-port, --admin-host, --data-dir   as for start
-  Legacy MCP clients (HTTP+SSE, 2024-11-05) connect to http://<host>:<port><path>/sse
+${MCP_HTTP_HELP}
 
-Options for mcp-stdio:
-  --wait-seconds <n>   as above
-  --admin-port <n>     admin console port (default 3000; skipped if busy, e.g. a second session)
-  --no-admin           do not start the admin console
-  --data-dir <dir>     as for start (share it between sessions to share rules and approvals)
-  --workspace <slug>   the client workspace these tool calls belong to (rules, budgets, approvals)
-  --server-id <id>     name to pin this server's tools under (default: derived from the command and its
-                       arguments; set it to keep the pins when those change)
-  MONT_AGENT_KEY       optional agent key (agk_...) or workspace key (mws_...) identifying this client
-  Tool rules use the MCP method: "MCP /api/mcp/tools/<tool name>" (wildcards allowed).
+${MCP_STDIO_HELP}
 
-Reviewing MCP tools (works while the gateway runs):
-  tools list                                     every pinned tool: status, hash and findings
-  tools diff <server-id> <tool>                  what changed since the definition was approved
-  tools approve <server-id> <tool> --hash <h>    trust exactly the definition with this hash (12+ characters)
-  --data-dir <dir>                               the gateway's data folder (default: current folder)
+${TOOLS_HELP}
 
-Options for start:
-  --target <url>       upstream API to protect (saved to config.json), e.g. https://api.mystore.com
-                       (default: UPSTREAM_URL env; if neither is set, the Setup tab value is kept)
-  --port <n>           proxy port (default: PORT env, then the Setup tab value, then ${DEFAULT_PROXY_PORT})
-  --host <addr>        proxy bind address (default: HOST env or 127.0.0.1; use 0.0.0.0 to expose it)
-  --admin-port <n>     admin console port (default: ADMIN_PORT env or ${DEFAULT_ADMIN_PORT})
-  --admin-host <addr>  admin console bind address (default: ADMIN_HOST env or 127.0.0.1)
-  --data-dir <dir>     folder for rules.json, config.json and logs.db (default: current folder)
+${START_HELP}
 
 Agents call the proxy at http://<host>:<port>/api/... and the request is forwarded to
 <target>/api/... only if your rules allow it. Configure everything else in the browser at
@@ -323,6 +341,11 @@ async function main() {
     }
     if (command === undefined || command === "help" || command === "--help" || command === "-h") {
         console.log(usage());
+        return;
+    }
+    const help = COMMAND_HELP.get(command);
+    if (help !== undefined && wantsHelp(rest)) {
+        console.log(help);
         return;
     }
     if (command === "start") {

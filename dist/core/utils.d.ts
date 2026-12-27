@@ -1,6 +1,8 @@
 import type { Request, Response } from "express";
 import type { Rule } from "./types";
 export declare function sendError(res: Response, status: number, error: string, message: string, extra?: Record<string, unknown>): void;
+/** Audit detail of a request decided by `why` under rule `key`: "rule POST /api/x" or "tier:small [rule POST /api/x]". */
+export declare const ruleDetail: (why: string, key: string) => string;
 export declare const UPGRADE_URL = "https://montweel.com/#license-renewal";
 export declare const PRO_REQUIRED_MESSAGE = "Pro feature \u2014 claim your free 90-day trial key (no payment card required) or upgrade at https://montweel.com";
 /**

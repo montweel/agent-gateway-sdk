@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
-import { AlertCircle, Award, BellRing, Building2, CheckCircle2, Clock, EyeOff, Package, Plus, RotateCcw, ScanSearch, Send, Server, ShieldOff, SlidersHorizontal, Trash2, Undo2, Wand2 } from 'lucide-react'
+import { AlertCircle, Award, BellRing, Building2, CheckCircle2, Clock, EyeOff, KeyRound, Package, Plus, RotateCcw, ScanSearch, Send, Server, ShieldOff, SlidersHorizontal, Trash2, Undo2, Wand2 } from 'lucide-react'
 import type { LicenseApi } from '../hooks/useLicense'
 import { AgencyBadge, LicenseCard, ProBadge } from '../components/LicenseCard'
 import { WorkspacesPanel } from '../components/WorkspacesPanel'
@@ -14,7 +14,9 @@ import type {
   BudgetSpec,
   DedupeSpec,
   BridgeStatus,
+  GatewayConfig,
   GatewaySettings,
+  RedactionSettings,
   PolicyPreset,
   Mode,
   NotifyResult,
@@ -226,6 +228,109 @@ const SECONDARY_BTN =
   'inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm font-medium text-slate-700 shadow-sm transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60'
 
 // =====================================================================
+// Request Secret Guard: the request half of config.json "redaction"
+// =====================================================================
+/** The gateway calls agent -> API "outbound" and API -> agent "inbound"; the labels here avoid both words. */
+function RequestGuardSection({ readOnly }: { readOnly: boolean }) {
+  const [saved, setSaved] = useState<RedactionSettings | null>(null)
+  const [on, setOn] = useState(false)
+  const [action, setAction] = useState<RedactionSettings['action']>('redact')
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
+
+  const show = useCallback((r: RedactionSettings | undefined) => {
+    if (!r) {
+      setError('This gateway does not report its redaction settings.')
+      return
+    }
+    setSaved(r)
+    setOn(r.enabled && r.directions.outbound)
+    setAction(r.action)
+  }, [])
+
+  useEffect(() => {
+    let live = true
+    api.get<GatewayConfig>('/config').then(
+      (res) => {
+        if (live) show(res.data.redaction)
+      },
+      (err: unknown) => {
+        if (live) setError(errorMessage(err))
+      }
+    )
+    return () => {
+      live = false
+    }
+  }, [show])
+
+  // Response masking shares the master switch and the action. This card must not turn it on or off.
+  const responsesOn = Boolean(saved?.enabled && saved.directions.inbound)
+
+  async function save() {
+    if (readOnly || !saved) return
+    setSaving(true)
+    setError(null)
+    setNotice(null)
+    try {
+      const redaction = on || responsesOn ? { enabled: true, directions: { outbound: on, inbound: responsesOn }, action } : { enabled: false, action }
+      const res = await api.post<{ config: GatewayConfig }>('/config', { redaction })
+      show(res.data.config.redaction)
+      setNotice(on ? 'Request Secret Guard is on. It applies to the next request.' : 'Request Secret Guard is off.')
+    } catch (err) {
+      setError(errorMessage(err))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <Section
+      icon={<KeyRound className="h-5 w-5" aria-hidden="true" />}
+      step="Wire DLP"
+      title="Request Secret Guard — Agent → API"
+      subtitle="Inspect what the agent SENDS before your API or MCP tool sees it: API keys, tokens, private keys, card numbers and SSNs in bodies, query values, headers and tool arguments."
+    >
+      {error && <ErrorBanner message={error} onDismiss={() => setError(null)} />}
+      {notice && <SuccessBanner message={notice} onDismiss={() => setNotice(null)} />}
+      {saved && (
+        <div className="space-y-4">
+          <label className="flex items-center gap-3 text-sm text-slate-700">
+            <Toggle label="Enable the Request Secret Guard" checked={on} onChange={setOn} disabled={readOnly} />
+            Scan agent requests for secrets
+          </label>
+          <div className="grid gap-4 md:grid-cols-2">
+            <Field
+              label="When a secret is found"
+              hint={responsesOn ? 'Response masking is also on in config.json ("redaction") and uses the same action.' : undefined}
+            >
+              <select
+                value={action}
+                disabled={readOnly || !(on || responsesOn)}
+                onChange={(e) => setAction(e.target.value as RedactionSettings['action'])}
+                className={INPUT_CLASS}
+              >
+                <option value="redact">Mask it and forward the rest</option>
+                <option value="block">Refuse the request (403)</option>
+                {saved.action === 'monitor' && <option value="monitor">Only log it (set in config.json)</option>}
+              </select>
+            </Field>
+          </div>
+          <button type="button" onClick={() => void save()} disabled={readOnly || saving} className={PRIMARY_BTN}>
+            {saving && <Spinner />}
+            Save request guard
+          </button>
+          <p className="text-xs text-slate-500">
+            Findings are written to the audit log without their values. Credentials your API needs (Authorization, Cookie, X-API-Key) are left alone. While this
+            is on, uploads and binary bodies cannot be scanned and are refused (415). In monitor mode nothing is changed, only logged.
+          </p>
+        </div>
+      )}
+    </Section>
+  )
+}
+
+// =====================================================================
 // The tab
 // =====================================================================
 export function SetupTab({
@@ -274,6 +379,8 @@ export function SetupTab({
   const [sendingDigest, setSendingDigest] = useState(false)
   const [withinHours, setWithinHours] = useState<boolean | undefined>(undefined)
   const [savingGuard, setSavingGuard] = useState(false)
+  /** Bumped by Refresh: remounts the request guard card, which loads its own settings. */
+  const [refreshes, setRefreshes] = useState(0)
 
   const apply = useCallback((data: SetupResponse) => {
     setTargetUrl(data.gateway.targetUrl)
@@ -448,7 +555,15 @@ export function SetupTab({
       <PageHeader
         title="Gateway Setup"
         subtitle="Point Mont at your store or API, set spending limits, and get approvals on your phone. No code needed."
-        action={<RefreshButton onClick={() => void Promise.all([load(), reloadRules()])} loading={loading} />}
+        action={
+          <RefreshButton
+            onClick={() => {
+              setRefreshes((n) => n + 1)
+              void Promise.all([load(), reloadRules()])
+            }}
+            loading={loading}
+          />
+        }
       />
 
       {error && <ErrorBanner message={error} onDismiss={() => setError(null)} />}
@@ -973,11 +1088,12 @@ export function SetupTab({
         )}
       </Section>
 
-      {/* ---------------- Response guard ---------------- */}
+      {/* ---------------- Request guard, response guard ---------------- */}
+      <RequestGuardSection key={refreshes} readOnly={readOnly} />
       <Section
         icon={<ScanSearch className="h-5 w-5" aria-hidden="true" />}
         step="Exfiltration"
-        title="Outbound response guard"
+        title="Response Guard — API → Agent"
         subtitle="Inspect what your API sends BACK before the agent sees it: stop bulk data dumps (e.g. 1,000 customer rows) and scrub API keys, tokens and card numbers in-flight. Applies to HTTP responses and MCP tool results."
       >
         {settings && (

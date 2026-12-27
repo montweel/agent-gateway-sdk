@@ -1,5 +1,6 @@
 # Mont (`agent-gateway-sdk`) — The Firewall Between AI Agents and Your APIs
 [![npm version](https://img.shields.io/npm/v/agent-gateway-sdk?style=flat-square&color=cb3837)](https://www.npmjs.com/package/agent-gateway-sdk)
+[![CI](https://github.com/montweel/agent-gateway-sdk/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/montweel/agent-gateway-sdk/actions/workflows/ci.yml)
 [![Website](https://img.shields.io/badge/Website-montweel.com-6366f1?style=flat-square)](https://montweel.com)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D20.17-10b981?style=flat-square)](https://nodejs.org)
 [![TypeScript](https://img.shields.io/badge/TypeScript-Ready-3b82f6?style=flat-square)](https://www.typescriptlang.org/)
@@ -41,9 +42,11 @@ Every decision is **fail-closed**. A request reaches your API only after every c
 
 ## Quickstart
 
-Requires **Node.js 20.17+** (or [Docker](#deploy-with-docker)).
+Requires **Node.js 20.17+** (or [Docker](#deploy-with-docker)). Slack **Socket Mode** needs Node.js 22+, or Node.js 20 started with `NODE_OPTIONS=--experimental-websocket`.
 
 > **Linux:** the prebuilt binary of `sqlite3` 6.0.1 needs **glibc 2.38 or newer** (Debian 13+, Ubuntu 24.04+). On older distros such as Debian 12 or Ubuntu 22.04 it fails with `GLIBC_2.38 not found`: run `npm rebuild sqlite3 --build-from-source` after installing (needs Python 3, `make` and a C++ compiler), or use the [official Docker image](#deploy-with-docker).
+>
+> **`npm warn deprecated prebuild-install@7.1.3`** during install comes from the upstream `sqlite3` package and is safe to ignore.
 
 ### (a) Express middleware: inside your Node.js app
 
@@ -383,14 +386,14 @@ An approval names the exact hash you reviewed, so a definition that changes in b
   - *Masked by default:* emails and phone numbers.
   - *Your own keys:* add field names to `audit.redactKeys` (or **Settings → Audit & PII Redaction**). They match the whole key, ignoring case, `_`, `-` and `.`, so `credit_card` also catches `creditCard`, but `key` does not catch `monkey`.
   - Rules still evaluate the real values, and approved requests replay from an AES-256-GCM encrypted original.
-- **Outbound response guard** (opt-in). Mont inspects what your API or MCP tool sends *back* before the agent sees it.
+- **Response Guard — API → Agent** (opt-in). Mont inspects what your API or MCP tool sends *back* before the agent sees it.
   - **Bulk dumps:** a JSON array longer than your limit (e.g. 1,000 customer rows) is withheld with `502 Response Policy Violation`, or truncated.
   - **Secrets:** they are scrubbed in-flight, or the response is withheld.
   - It works in proxy mode, middleware mode and on every MCP transport.
 
 #### In-flight redaction (DLP)
 
-The scrubber above cleans what Mont *stores*. In-flight redaction cleans what is *sent*: secrets and PII are masked in agent requests before your API or MCP server sees them, and in responses before the agent sees them. It runs locally, needs no extra packages, works on every license tier and is **off by default**. Turn it on in `config.json` (or `POST /config`):
+The scrubber above cleans what Mont *stores*. In-flight redaction cleans what is *sent*: secrets and PII are masked in agent requests before your API or MCP server sees them, and in responses before the agent sees them. It runs locally, needs no extra packages, works on every license tier and is **off by default**. For requests, switch it on in the dashboard (**Gateway Setup → Request Secret Guard — Agent → API**). For both directions, use `config.json` (or `POST /config`):
 
 ```json
 "redaction": {
@@ -524,7 +527,7 @@ Each **workspace** has its own rules, budgets, upstream URL, emergency switch, b
 
 ## Deploy with Docker
 
-The official image is **`ghcr.io/montweel/agent-gateway`** (`linux/amd64` and `linux/arm64`). Tags: `latest`, `<major>.<minor>` (e.g. `2.4`) and the exact version (e.g. `2.4.0`).
+The official image is **`ghcr.io/montweel/agent-gateway`** (`linux/amd64` and `linux/arm64`). Tags: `latest`, `<major>.<minor>` (e.g. `2.4`) and the exact version (e.g. `2.4.1`).
 
 Copy [`docker-compose.yml`](docker-compose.yml) next to your other services, then:
 
@@ -648,7 +651,7 @@ npm run keygen -- verify MONT-V2.eyJ2Ijoy...
 ```bash
 npm install && npm --prefix dashboard install
 npm run typecheck      # gateway + tools
-npm test               # 16 files, 304 tests: fail-closed chaos, v1.2, v1.3 shop kit, v2.0 enterprise, owner UX,
+npm test               # 16 files, 312 tests: fail-closed chaos, v1.2, v1.3 shop kit, v2.0 enterprise, owner UX,
                        # audit trail, compliance, secret masking, license gating, Community phone approvals,
                        # monitor mode, tool pinning, wire redaction, shared database, cluster mode, audit writer
 npm run check:server-json   # server.json (MCP Registry) matches package.json

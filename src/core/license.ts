@@ -51,7 +51,7 @@ const FREE_TRIAL_CTA =
 const KEY_EXPIRED_REASON = `Your Mont Pro key has expired. ${FREE_TRIAL_CTA}`;
 const TAMPERED_REASON = `Install records for this gateway were modified or copied from another machine, so the instant trial is disabled. ${FREE_TRIAL_CTA}`;
 const TRIAL_KEY_USED_REASON =
-  "This machine already used its free 90-day trial key, so another trial key can't be added. Upgrade to a paid Team Pro key at https://montweel.com.";
+  "This machine already used its free 90-day trial key, so another trial key can't be added. The first trial key still works here until it expires; to go beyond that, upgrade to a paid Team Pro key at https://montweel.com.";
 const TRIAL_KEY_WINDOW_REASON =
   "Free 90-day trial keys must be activated within 100 days of first install, and that window has passed. Upgrade to a paid Team Pro key at https://montweel.com.";
 const TRIAL_EXPIRED_REASON = `Your 7-day instant Pro trial has ended. ${FREE_TRIAL_CTA}`;
@@ -122,6 +122,7 @@ export function featuresFor(tier: LicenseTier, maxWorkspaces: number): LicenseFe
 
 export interface LicenseStatus {
   valid: boolean;
+  /** The key or trial ran out. False for a key refused for another reason (see `reason`). */
   expired: boolean;
   isTrial: boolean;
   tier: LicenseTier;
@@ -314,14 +315,19 @@ export interface LicenseService {
   /** Background refresh (other processes may activate a key; keys expire). */
   start(intervalMs?: number): void;
   stop(): void;
-  /** Stores a key that already passed verifyLicenseKey. */
-  saveLicenseKey(licenseKey: string): Promise<void>;
+  /**
+   * Checks signature, expiry and trial eligibility, then stores the key. A refused key changes
+   * nothing: whatever license was active before stays active.
+   */
+  saveLicenseKey(licenseKey: string): Promise<SaveKeyResult>;
   removeLicenseKey(): Promise<void>;
   /** Startup: restore trial start + license key from mont-state.json / ~/.montweel/anchor.json into logs.db. */
   restoreState(): Promise<void>;
   /** Dev/test helper: restart the trial now, or backdate it so it ended yesterday. */
   simulateTrial(expired: boolean): Promise<void>;
 }
+
+export type SaveKeyResult = { ok: true; status: LicenseStatus } | { ok: false; reason: string };
 
 export interface LicenseServiceOptions {
   /** mont-state.json location (default: next to logs.db is chosen by the caller). */
@@ -435,7 +441,8 @@ export function createLicenseService(db: Db, options: LicenseServiceOptions): Li
     const result = verifyLicenseKey(licenseKey);
     if (!result.ok) return undefined; // a bad or tampered key never grants anything
     const { payload } = result;
-    let active = now < payload.exp;
+    const expired = now >= payload.exp;
+    let active = !expired;
     let reason: string | undefined = active ? undefined : KEY_EXPIRED_REASON;
 
     // Free trial keys: one per machine, and only claimable within 100 days of first install.
@@ -456,7 +463,7 @@ export function createLicenseService(db: Db, options: LicenseServiceOptions): Li
     }
     const base = {
       valid: active,
-      expired: !active,
+      expired,
       isTrial: false,
       org: payload.org,
       email: payload.email,
@@ -482,21 +489,21 @@ export function createLicenseService(db: Db, options: LicenseServiceOptions): Li
     const now = Date.now();
     const install = await syncInstallState(now);
 
-    // Priority 1: a signed key. An active one wins; otherwise report the expired one.
+    // Priority 1: a signed key. An active one wins; otherwise report the expired or refused one.
     const candidates: { key: string | undefined; source: "OPTION" | "ENV" | "DB" }[] = [
       { key: options.licenseKey?.trim(), source: "OPTION" },
       { key: process.env.MONT_LICENSE_KEY?.trim(), source: "ENV" },
       { key: await getSetting(SETTING_LICENSE_KEY), source: "DB" },
     ];
-    let expiredKey: LicenseStatus | undefined;
+    let unusableKey: LicenseStatus | undefined;
     for (const { key, source } of candidates) {
       if (!key) continue;
       const status = await statusFromKey(key, source, now, install);
       if (!status) continue;
       if (status.valid) return status;
-      expiredKey ??= status;
+      unusableKey ??= status;
     }
-    if (expiredKey) return expiredKey;
+    if (unusableKey) return unusableKey;
 
     // Tampered install records: no trial, a valid license key is required.
     if (install.tampered) {
@@ -572,6 +579,13 @@ export function createLicenseService(db: Db, options: LicenseServiceOptions): Li
     },
     saveLicenseKey: async (licenseKey) => {
       const key = licenseKey.trim();
+      const verified = verifyLicenseKey(key);
+      if (!verified.ok) return verified;
+      // Everything is checked before the first write, so a refused key never replaces a working one.
+      const now = Date.now();
+      const checked = await statusFromKey(key, "DB", now, await syncInstallState(now));
+      if (!checked?.valid) return { ok: false, reason: checked?.reason ?? "The license key could not be used." };
+
       await setSetting(SETTING_LICENSE_KEY, key);
       const lic = readStateFile(licenseFile);
       if (lic.state !== "tampered") {
@@ -579,7 +593,7 @@ export function createLicenseService(db: Db, options: LicenseServiceOptions): Li
         const { firstSeenAt, trialKeyHash } = await syncInstallState(Date.now());
         writeStateFile(licenseFile, { firstSeenAt, licenseKey: key, trialKeyHash });
       }
-      await resolveLicenseStatus();
+      return { ok: true, status: await resolveLicenseStatus() };
     },
     removeLicenseKey: async () => {
       await db.run("DELETE FROM system_settings WHERE key = ?", [SETTING_LICENSE_KEY]);

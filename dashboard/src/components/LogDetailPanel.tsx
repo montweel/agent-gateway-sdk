@@ -3,6 +3,7 @@ import type { ReactNode } from 'react'
 import { AlertTriangle, BadgeCheck, Fingerprint, Link2, Lock, UserCheck, UserRound } from 'lucide-react'
 import { api, errorMessage } from '../lib/api'
 import type { LogDetail } from '../lib/types'
+import { formatAuditDetail } from '../lib/utils'
 import { JsonInspector } from './JsonInspector'
 import { EndUserBadge } from './EndUserBadge'
 import { Spinner } from './ui'
@@ -41,6 +42,19 @@ const REDACTION_TITLES = {
   would_redact: 'Dry run: sensitive data left unmasked',
   would_block: 'Dry run: would have been blocked',
 } as const
+
+/** Why a row without a stored response has none. */
+function noResponseLabel(d: LogDetail): string {
+  if (d.response_pending) return 'Response still in flight'
+  if (d.status === 'RESPONSE_SCRUBBED') {
+    return d.method === 'MCP'
+      ? 'The tool result was scrubbed in-flight, then delivered to the agent. Tool results are not stored in the audit log.'
+      : 'The response was scrubbed in-flight, then delivered to the agent. See the paired ALLOWED (or APPROVED) row of this request for the redacted snapshot.'
+  }
+  if (d.status === 'RESPONSE_BLOCKED') return 'The upstream answered, but the response was withheld from the agent'
+  if (d.status === 'ALLOWED' || d.status === 'APPROVED' || d.status.startsWith('WOULD_')) return 'No response recorded (capture was off, or the row predates it)'
+  return 'Not forwarded, so there is no upstream response'
+}
 
 /** The approval column: who approved / rejected this row, or what happened to the held request. */
 function approvalField(d: LogDetail): { label: string; value: ReactNode } {
@@ -170,7 +184,7 @@ export function LogDetailPanel({ id }: { id: number }) {
               : detail.status === 'WOULD_REDACT'
                 ? 'Sensitive data went through unchanged. Enforced, it would have been masked'
                 : 'This request would have been allowed in enforce mode too'}
-          {detail.detail && detail.status.startsWith('WOULD_') ? <>: <span className="break-all font-mono">{detail.detail}</span></> : '.'}
+          {detail.detail && detail.status.startsWith('WOULD_') ? <>: <span className="break-all font-mono">{formatAuditDetail(detail.detail)}</span></> : '.'}
         </p>
       )}
 
@@ -227,11 +241,7 @@ export function LogDetailPanel({ id }: { id: number }) {
                 ? `Not stored: ${resp.note}`
                 : resp
                   ? 'Empty body'
-                  : detail.response_pending
-                    ? 'Response still in flight'
-                    : detail.status === 'ALLOWED' || detail.status === 'APPROVED' || detail.status.startsWith('WOULD_')
-                      ? 'No response recorded (capture was off, or the row predates it)'
-                      : 'Not forwarded, so there is no upstream response'
+                  : noResponseLabel(detail)
             }
             defaultExpandDepth={2}
           />

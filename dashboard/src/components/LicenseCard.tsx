@@ -38,10 +38,14 @@ export function ProLockLink({ onOpen, label = 'Renew free ↗' }: { onOpen: () =
   )
 }
 
+/** A genuine, unexpired key this installation may not use, e.g. a second free trial key. `reason` says why. */
+const isRefused = (l: LicenseStatus): boolean => !l.valid && !l.expired && Boolean(l.reason)
+
 function statusBadge(l: LicenseStatus): { tone: Tone; label: string } {
   if (l.tier === 'PRO' && l.isTrial) return { tone: 'green', label: '7-Day Free Pro Trial' }
   if (l.tier === 'AGENCY') return { tone: 'violet', label: 'Mont Agency Active' }
   if (l.tier === 'PRO') return { tone: 'violet', label: 'Mont Pro Active' }
+  if (isRefused(l)) return { tone: 'amber', label: 'Community Edition (Key Not Accepted)' }
   if (!l.expired) return { tone: 'slate', label: 'Community Edition' }
   return { tone: 'amber', label: l.isTrial ? 'Community Edition (Trial Expired)' : 'Community Edition (Key Expired)' }
 }
@@ -104,13 +108,16 @@ export function LicenseCard({ licenseApi, readOnly }: { licenseApi: LicenseApi; 
     try {
       const res = await api.post<LicenseStatus>('/license', { licenseKey: keyInput.trim() })
       setLicense(res.data)
+      if (res.data.tier === 'COMMUNITY') {
+        setError(res.data.reason ?? 'That key was not activated.')
+        return
+      }
       setKeyInput('')
       setMessage(
-        res.data.tier !== 'COMMUNITY'
-          ? `Mont ${res.data.tier === 'AGENCY' ? 'Agency' : 'Pro'} is active until ${formatDate(res.data.expiresAt)} (${res.data.maxWorkspaces ?? 1} workspaces).`
-          : 'That key is valid but has already expired. Get a fresh free 90-day trial key at montweel.com/#license-renewal.'
+        `Mont ${res.data.tier === 'AGENCY' ? 'Agency' : 'Pro'} is active until ${formatDate(res.data.expiresAt)} (${res.data.maxWorkspaces ?? 1} workspaces).`
       )
     } catch (err) {
+      // A refused key (expired, second trial key, bad signature): the gateway says why and keeps the current license.
       setError(errorMessage(err))
     } finally {
       setBusy(false)
@@ -146,7 +153,9 @@ export function LicenseCard({ licenseApi, readOnly }: { licenseApi: LicenseApi; 
           </h2>
           {license ? (
             <p className="mt-0.5 text-xs text-slate-500">
-              {license.expired
+              {isRefused(license)
+                ? 'The stored key is not active on this machine'
+                : license.expired
                 ? `Expired ${formatDate(license.expiresAt)}`
                 : `Expires ${formatDate(license.expiresAt)} · ${license.daysRemaining ?? 0} day${
                     license.daysRemaining === 1 ? '' : 's'
@@ -174,7 +183,7 @@ export function LicenseCard({ licenseApi, readOnly }: { licenseApi: LicenseApi; 
         — no credit card or payment required.
       </div>
 
-      {license?.reason && license.expired && <p className="mt-3 text-xs text-amber-800">{license.reason}</p>}
+      {license?.reason && !license.valid && <p className="mt-3 text-xs text-amber-800">{license.reason}</p>}
       {license && <PlanFeatures license={license} />}
 
       <div className="mt-4">

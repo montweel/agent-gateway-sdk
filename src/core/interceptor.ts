@@ -22,7 +22,7 @@ import type { Audit, Caller } from "./pendingQueue";
 import { applyOperatingMode, emergencyFloor } from "./operatingMode";
 import { applyMonitor } from "./policyMode";
 import { callerIdOf, extractAmount } from "./guards";
-import { extractBody, failClosed, normalizePath, sendCaughtError, sendError, withTimeout } from "./utils";
+import { extractBody, failClosed, normalizePath, ruleDetail, sendCaughtError, sendError, withTimeout } from "./utils";
 import { resolveWorkspace, scopedRuleKey, splitWorkspacePath } from "./workspaces";
 import type { Workspace } from "./workspaces";
 import { createResponseInspector, guardHost, readRawBody, restoreBody, scanRequest } from "./httpRedaction";
@@ -279,7 +279,7 @@ export function createInterceptor(ctx: GatewayContext): RequestHandler {
           userAgent: caller.userAgent,
           // "default-deny" stays bare: the unknown-endpoint filters match it exactly.
           detail: would
-            ? entry ? `${why} [rule ${entry.key}]` : why
+            ? entry ? ruleDetail(why, entry.key) : why
             : [shadowNote ?? (decision.matched === "rule" ? null : decision.matched), found?.detail].filter(Boolean).join("; ") || null,
           redaction: found?.record,
           amount,

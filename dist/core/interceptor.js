@@ -259,7 +259,7 @@ function createInterceptor(ctx) {
                     userAgent: caller.userAgent,
                     // "default-deny" stays bare: the unknown-endpoint filters match it exactly.
                     detail: would
-                        ? entry ? `${why} [rule ${entry.key}]` : why
+                        ? entry ? (0, utils_1.ruleDetail)(why, entry.key) : why
                         : [shadowNote ?? (decision.matched === "rule" ? null : decision.matched), found?.detail].filter(Boolean).join("; ") || null,
                     redaction: found?.record,
                     amount,

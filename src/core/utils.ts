@@ -25,6 +25,9 @@ export function sendError(
   res.status(status).json({ error, message, ...extra });
 }
 
+/** Audit detail of a request decided by `why` under rule `key`: "rule POST /api/x" or "tier:small [rule POST /api/x]". */
+export const ruleDetail = (why: string, key: string): string => (why === "rule" ? `rule ${key}` : `${why} [rule ${key}]`);
+
 export const UPGRADE_URL = "https://montweel.com/#license-renewal";
 
 export const PRO_REQUIRED_MESSAGE =

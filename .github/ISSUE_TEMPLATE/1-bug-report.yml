@@ -1,0 +1,58 @@
+name: Bug report
+description: Something does not work as documented
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Security vulnerability?** Do not report it here. Use a [private report](https://github.com/montweel/agent-gateway-sdk/security/advisories/new) instead.
+
+        Remove license keys, tokens, agent keys and customer data from everything you paste.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Also say what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: The command you ran, the request you sent, and a minimal rules.json / config.json if they matter.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `npx agent-gateway-sdk --version`
+      placeholder: 2.4.1
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: How do you run it?
+      options:
+        - Standalone proxy (start)
+        - MCP proxy over HTTP (mcp-http)
+        - MCP proxy over stdio (mcp-stdio)
+        - Express middleware
+        - Docker
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Operating system and Node.js version
+      placeholder: Windows 11, Node.js 22.20
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Console output around the problem, without secrets.
+      render: shell

@@ -4,7 +4,7 @@ import { api, errorMessage } from '../lib/api'
 import { useDebouncedValue } from '../hooks/useDebouncedValue'
 import type { RulesApi } from '../hooks/useRules'
 import type { LogRow, RevokeResponse, Rules } from '../lib/types'
-import { formatTime, hasRule, INPUT_CLASS, READ_ONLY_HINT, ruleKey, suggestedMode } from '../lib/utils'
+import { formatAuditDetail, formatTime, hasRule, INPUT_CLASS, READ_ONLY_HINT, ruleKey, suggestedMode } from '../lib/utils'
 import { Badge, ErrorBanner, MethodBadge, PageHeader, RefreshButton, Spinner, SuccessBanner } from '../components/ui'
 import { LOG_TONES } from '../lib/tones'
 import { RevokeModal } from '../components/RevokeModal'
@@ -37,6 +37,8 @@ export interface LogsFilter {
   /** ISO start time, e.g. the start of the Analytics window. */
   from?: string
 }
+
+const LIVE_POLL_MS = 4000
 
 const KNOWN_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'MCP']
 
@@ -168,6 +170,38 @@ export function LogsTab({
     )
   }, [params, requestKey])
 
+  // Live: re-reads the list in the background, without the loading skeleton. Paused while somebody is
+  // reading a row or looking for something, so the table never moves under them.
+  const [live, setLive] = useState(true)
+  const rowOpen = logs.some((l) => expanded.has(l.id))
+  const livePaused = rowOpen ? 'a row is expanded' : hasActiveFilters ? 'a filter is active' : null
+  const polling = live && livePaused === null && !loading
+
+  useEffect(() => {
+    if (!polling) return
+    let active = true
+    let busy = false
+    const id = window.setInterval(() => {
+      if (document.hidden || busy) return
+      busy = true
+      // Does not take a new requestId: a regular request started meanwhile wins over this answer.
+      const seen = requestId.current
+      api
+        .get<LogRow[]>('/logs', { params })
+        .then((res) => {
+          if (active && seen === requestId.current) setLogs(res.data)
+        })
+        .catch(() => undefined) // the connection indicator in the top bar shows an unreachable gateway
+        .finally(() => {
+          busy = false
+        })
+    }, LIVE_POLL_MS)
+    return () => {
+      active = false
+      window.clearInterval(id)
+    }
+  }, [polling, params])
+
   function load() {
     setReloadToken((t) => t + 1)
   }
@@ -266,7 +300,7 @@ export function LogsTab({
         title="Audit Logs"
         subtitle="Inspect and filter agent traffic. Revoke any approved action and block its caller in one click."
         action={
-          <div className="flex gap-2">
+          <div className="flex flex-wrap justify-end gap-2">
             <button
               type="button"
               onClick={() => void exportCsv()}
@@ -290,6 +324,22 @@ export function LogsTab({
               <FileCheck2 className="h-4 w-4 text-indigo-600" aria-hidden="true" />
               Export Auditor Pack
               {!isPro && <ProBadge />}
+            </button>
+            <button
+              type="button"
+              aria-pressed={live}
+              onClick={() => setLive((v) => !v)}
+              title={
+                !live
+                  ? 'Turn on automatic refresh'
+                  : livePaused
+                    ? `Automatic refresh is paused while ${livePaused}`
+                    : `Refreshes every ${LIVE_POLL_MS / 1000} seconds. Click to turn off.`
+              }
+              className="inline-flex shrink-0 items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 shadow-sm transition hover:bg-slate-50"
+            >
+              <span className={`h-2 w-2 rounded-full ${!live ? 'bg-slate-300' : livePaused ? 'bg-amber-400' : 'bg-emerald-500'}`} aria-hidden="true" />
+              {!live ? 'Live off' : livePaused ? 'Live (paused)' : 'Live'}
             </button>
             <RefreshButton onClick={() => void refreshAll()} loading={loading} />
           </div>
@@ -606,7 +656,8 @@ export function LogsTab({
                               </span>
                             </span>
                           )}
-                          {unregistered && (
+                          {/* Unknown endpoints have "Create Rule" in the Actions column instead. */}
+                          {unregistered && !(unknown && onCreateRule) && (
                             <button
                               type="button"
                               onClick={() => void quickAdd(log.path, log.method)}
@@ -676,8 +727,8 @@ export function LogsTab({
                             <span className="text-xs text-slate-500">{unregistered ? 'No rule matched' : 'Rule added since'}</span>
                           )
                         ) : log.detail ? (
-                          <span className="block max-w-full truncate text-xs text-slate-500" title={log.detail}>
-                            {log.detail}
+                          <span className="block max-w-full truncate text-xs text-slate-500" title={formatAuditDetail(log.detail)}>
+                            {formatAuditDetail(log.detail)}
                           </span>
                         ) : null}
                       </td>

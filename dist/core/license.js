@@ -51,7 +51,7 @@ const TRIAL_KEY_WINDOW_MS = 100 * DAY_MS;
 const FREE_TRIAL_CTA = "Activate your free 90-day Team Pro trial key at montweel.com/#license-renewal — no credit card or payment required.";
 const KEY_EXPIRED_REASON = `Your Mont Pro key has expired. ${FREE_TRIAL_CTA}`;
 const TAMPERED_REASON = `Install records for this gateway were modified or copied from another machine, so the instant trial is disabled. ${FREE_TRIAL_CTA}`;
-const TRIAL_KEY_USED_REASON = "This machine already used its free 90-day trial key, so another trial key can't be added. Upgrade to a paid Team Pro key at https://montweel.com.";
+const TRIAL_KEY_USED_REASON = "This machine already used its free 90-day trial key, so another trial key can't be added. The first trial key still works here until it expires; to go beyond that, upgrade to a paid Team Pro key at https://montweel.com.";
 const TRIAL_KEY_WINDOW_REASON = "Free 90-day trial keys must be activated within 100 days of first install, and that window has passed. Upgrade to a paid Team Pro key at https://montweel.com.";
 const TRIAL_EXPIRED_REASON = `Your 7-day instant Pro trial has ended. ${FREE_TRIAL_CTA}`;
 exports.LICENSE_TIERS = ["COMMUNITY", "PRO", "AGENCY"];
@@ -291,7 +291,8 @@ function createLicenseService(db, options) {
         if (!result.ok)
             return undefined; // a bad or tampered key never grants anything
         const { payload } = result;
-        let active = now < payload.exp;
+        const expired = now >= payload.exp;
+        let active = !expired;
         let reason = active ? undefined : KEY_EXPIRED_REASON;
         // Free trial keys: one per machine, and only claimable within 100 days of first install.
         // Paid keys skip this and run until `exp`.
@@ -313,7 +314,7 @@ function createLicenseService(db, options) {
         }
         const base = {
             valid: active,
-            expired: !active,
+            expired,
             isTrial: false,
             org: payload.org,
             email: payload.email,
@@ -337,13 +338,13 @@ function createLicenseService(db, options) {
     async function resolveUncached() {
         const now = Date.now();
         const install = await syncInstallState(now);
-        // Priority 1: a signed key. An active one wins; otherwise report the expired one.
+        // Priority 1: a signed key. An active one wins; otherwise report the expired or refused one.
         const candidates = [
             { key: options.licenseKey?.trim(), source: "OPTION" },
             { key: process.env.MONT_LICENSE_KEY?.trim(), source: "ENV" },
             { key: await getSetting(SETTING_LICENSE_KEY), source: "DB" },
         ];
-        let expiredKey;
+        let unusableKey;
         for (const { key, source } of candidates) {
             if (!key)
                 continue;
@@ -352,10 +353,10 @@ function createLicenseService(db, options) {
                 continue;
             if (status.valid)
                 return status;
-            expiredKey ?? (expiredKey = status);
+            unusableKey ?? (unusableKey = status);
         }
-        if (expiredKey)
-            return expiredKey;
+        if (unusableKey)
+            return unusableKey;
         // Tampered install records: no trial, a valid license key is required.
         if (install.tampered) {
             return community({
@@ -428,6 +429,14 @@ function createLicenseService(db, options) {
         },
         saveLicenseKey: async (licenseKey) => {
             const key = licenseKey.trim();
+            const verified = verifyLicenseKey(key);
+            if (!verified.ok)
+                return verified;
+            // Everything is checked before the first write, so a refused key never replaces a working one.
+            const now = Date.now();
+            const checked = await statusFromKey(key, "DB", now, await syncInstallState(now));
+            if (!checked?.valid)
+                return { ok: false, reason: checked?.reason ?? "The license key could not be used." };
             await setSetting(SETTING_LICENSE_KEY, key);
             const lic = (0, installAnchor_1.readStateFile)(licenseFile);
             if (lic.state !== "tampered") {
@@ -435,7 +444,7 @@ function createLicenseService(db, options) {
                 const { firstSeenAt, trialKeyHash } = await syncInstallState(Date.now());
                 (0, installAnchor_1.writeStateFile)(licenseFile, { firstSeenAt, licenseKey: key, trialKeyHash });
             }
-            await resolveLicenseStatus();
+            return { ok: true, status: await resolveLicenseStatus() };
         },
         removeLicenseKey: async () => {
             await db.run("DELETE FROM system_settings WHERE key = ?", [SETTING_LICENSE_KEY]);

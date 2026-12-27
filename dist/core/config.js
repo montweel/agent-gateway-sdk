@@ -225,6 +225,8 @@ function parseRedaction(value, base = constants_1.DEFAULT_CONFIG.redaction) {
     }
     return { config, problems };
 }
+/** The parser's message without the excerpt of the file it may quote: config.json can hold secrets. */
+const jsonProblem = (err) => (err instanceof Error ? err.message : String(err)).replace(/,\s*(?:\.\.\.)?"[\s\S]*is not valid JSON$/, "");
 const newSecret = () => (0, crypto_1.randomHex)(32);
 const validSecret = (v) => typeof v === "string" && v.length >= 32;
 function createConfigStore(configPath, options, follower) {
@@ -235,12 +237,32 @@ function createConfigStore(configPath, options, follower) {
         console.error(`config.json could not be read. In-flight redaction ${lastRedaction ? "keeps its last settings" : "is ON with its default settings"} until it can.`);
         return (lastRedaction ?? (lastRedaction = { ...constants_1.DEFAULT_CONFIG.redaction, enabled: true }));
     };
+    /** Loud on purpose: every setting in the file, security settings included, is out of force until it is fixed. */
+    function reportBroken(problem) {
+        if (follower)
+            return; // the primary reports it once for the whole cluster
+        console.error([
+            "",
+            "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!",
+            "  CONFIG ERROR: config.json is not valid JSON",
+            `  File:    ${configPath}`,
+            `  Problem: ${problem}`,
+            "  None of its settings are in force until this is fixed. Defaults",
+            "  apply instead: agent keys are NOT required, SSO trust is off, and the",
+            "  static admin tokens, upstream target, rate limit and mode in this file",
+            "  are ignored. Access rules (rules.json) are not affected.",
+            "  Fix the syntax (often a missing or extra comma); it is re-read at once.",
+            "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!",
+            "",
+        ].join("\n"));
+    }
     const cache = (0, fileCache_1.createFileCache)(configPath, (text) => {
         if (text === null)
             return { raw: {}, parseError: false, redaction: lastRedaction || fs_1.default.existsSync(configPath) ? redactionFallback() : constants_1.DEFAULT_CONFIG.redaction };
         try {
             const parsed = JSON.parse(text);
             if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+                reportBroken("the file must contain one JSON object, like { ... }");
                 return { raw: {}, parseError: true, redaction: redactionFallback() };
             }
             const mode = parsed.mode;
@@ -257,13 +279,16 @@ function createConfigStore(configPath, options, follower) {
             return { raw: parsed, parseError: false, redaction: redaction.config };
         }
         catch (err) {
-            console.error("Could not parse config.json:", err);
+            reportBroken(jsonProblem(err));
             return { raw: {}, parseError: true, redaction: redactionFallback() };
         }
     }, follower?.recheckMs);
     // Used only if the generated secret cannot be written to disk.
     let memorySecret;
     function persist(merged) {
+        // `merged` starts from what could be read: writing it over a broken file would erase its settings.
+        if (cache.get().parseError)
+            throw new Error(`${configPath} is not valid JSON, so it was not changed. Fix the file first.`);
         (0, utils_1.writeJsonAtomic)(configPath, merged);
         cache.invalidate();
     }

@@ -1,7 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.registerLicenseRoutes = registerLicenseRoutes;
-const license_1 = require("../license");
 const utils_1 = require("../utils");
 /** License status (any signed-in user) and key management (admin only). */
 function registerLicenseRoutes(router, ctx) {
@@ -23,13 +22,13 @@ function registerLicenseRoutes(router, ctx) {
                 (0, utils_1.sendError)(res, 400, "Bad Request", "licenseKey must be a MONT-... key.");
                 return;
             }
-            const result = (0, license_1.verifyLicenseKey)(licenseKey);
+            const result = await license.saveLicenseKey(licenseKey);
             if (!result.ok) {
+                // Nothing was stored: the previous license, if any, is still active.
                 (0, utils_1.sendError)(res, 400, "Bad Request", result.reason);
                 return;
             }
-            await license.saveLicenseKey(licenseKey);
-            res.json(await license.resolveLicenseStatus());
+            res.json(result.status);
         }
         catch (err) {
             (0, utils_1.sendInternalError)(res, "Save license error", err, "Could not save the license key.");
@@ -46,13 +45,12 @@ function registerLicenseRoutes(router, ctx) {
             (0, utils_1.sendInternalError)(res, "Remove license error", err, "Could not remove the license key.");
         }
     });
-    // Dev/test helper: ?state=expired (trial began 8 days ago) or ?state=active (trial begins now).
+    // The route below resets the trial clock and the one-trial-key-per-machine claim, so it exists only in test runs.
+    if (process.env.NODE_ENV !== "test")
+        return;
+    // Test helper: ?state=expired (trial began 8 days ago) or ?state=active (trial begins now).
     // Also accepts { "state": "expired" | "active" } or { "expired": boolean } in the body.
     router.post("/license/simulate-trial-expiry", async (req, res) => {
-        if (process.env.NODE_ENV === "production") {
-            (0, utils_1.sendError)(res, 404, "Not Found", "Not available in production.");
-            return;
-        }
         if (!auth.requireAdmin(req, res))
             return;
         try {

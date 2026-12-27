@@ -1,5 +1,29 @@
 # Changelog
 
+## v2.4.1
+
+### Added
+
+- **Request Secret Guard card.** Turn on scanning of agent requests for secrets, and choose between masking and refusing, in **Gateway Setup**. Until now this needed `config.json` or the API. The two guards are now labelled by direction: **Request Secret Guard — Agent → API** and **Response Guard — API → Agent**.
+- **Live audit log.** The Audit Logs tab refreshes every 4 seconds without flickering. It pauses while a row is expanded, a filter is active or the browser tab is hidden, and can be switched off.
+- **`--help` and `-h` for every subcommand:** `start`, `mcp-http`, `mcp-stdio` and `tools`.
+- **Project files.** `SECURITY.md` with private reporting channels, issue templates, and a CI workflow that builds, lints and tests every push to `main` and every pull request.
+
+### Improved
+
+- **Invalid `config.json` is reported prominently.** The error names the file, the problem and the settings that are not in force. File contents are not printed.
+- **Hardening:** the `simulate-trial-expiry` license test route is registered only when `NODE_ENV=test`. Before, it was left out only when `NODE_ENV=production`.
+- **Calmer Community badge.** Without an active key, the sidebar shows `Community · Free Forever` instead of an expiry warning.
+- **Clearer terms.** `TERMS.md` names the Elastic License 2.0 as the source license and gives it precedence for the source code. It also authorizes active Agency license holders to host isolated workspaces for their clients.
+- **Install notes** explain the `prebuild-install` deprecation warning, which comes from `sqlite3`, and say that Slack Socket Mode needs Node.js 22, or Node.js 20 with `--experimental-websocket`. This was already so, but not documented.
+
+### Fixed
+
+- **A refused license key no longer replaces a working one.** Signature, expiry and trial eligibility are checked before anything is saved. `POST /license` now answers `400` with the reason for expired keys and repeated trial keys too; before, it answered `200` with the Community status.
+- **Refused trial keys are no longer described as expired.** The dashboard shows the actual reason. If v2.4.0 stored a second trial key over your first one, enter the first key again: it works until it expires.
+- **`start --target` no longer overwrites a `config.json` it cannot parse.** It exits with an error and leaves the file unchanged.
+- **Audit log wording.** Scrubbed and withheld responses are no longer described as "not forwarded", monitor-mode rows no longer repeat the word "rule", and unknown endpoints show one button for creating a rule instead of two.
+
 ## v2.4.0
 
 ### Before you upgrade

@@ -239,6 +239,9 @@ export function parseRedaction(value: unknown, base: RedactionConfig = DEFAULT_C
   return { config, problems };
 }
 
+/** The parser's message without the excerpt of the file it may quote: config.json can hold secrets. */
+const jsonProblem = (err: unknown): string => (err instanceof Error ? err.message : String(err)).replace(/,\s*(?:\.\.\.)?"[\s\S]*is not valid JSON$/, "");
+
 const newSecret = (): string => randomHex(32);
 const validSecret = (v: unknown): v is string => typeof v === "string" && v.length >= 32;
 
@@ -251,11 +254,33 @@ export function createConfigStore(configPath: string, options: AgentGatewayOptio
     return (lastRedaction ??= { ...DEFAULT_CONFIG.redaction, enabled: true });
   };
 
+  /** Loud on purpose: every setting in the file, security settings included, is out of force until it is fixed. */
+  function reportBroken(problem: string): void {
+    if (follower) return; // the primary reports it once for the whole cluster
+    console.error(
+      [
+        "",
+        "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!",
+        "  CONFIG ERROR: config.json is not valid JSON",
+        `  File:    ${configPath}`,
+        `  Problem: ${problem}`,
+        "  None of its settings are in force until this is fixed. Defaults",
+        "  apply instead: agent keys are NOT required, SSO trust is off, and the",
+        "  static admin tokens, upstream target, rate limit and mode in this file",
+        "  are ignored. Access rules (rules.json) are not affected.",
+        "  Fix the syntax (often a missing or extra comma); it is re-read at once.",
+        "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!",
+        "",
+      ].join("\n")
+    );
+  }
+
   const cache = createFileCache<ParsedConfig>(configPath, (text) => {
     if (text === null) return { raw: {}, parseError: false, redaction: lastRedaction || fs.existsSync(configPath) ? redactionFallback() : DEFAULT_CONFIG.redaction };
     try {
       const parsed: unknown = JSON.parse(text);
       if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+        reportBroken("the file must contain one JSON object, like { ... }");
         return { raw: {}, parseError: true, redaction: redactionFallback() };
       }
       const mode = (parsed as { mode?: unknown }).mode;
@@ -270,7 +295,7 @@ export function createConfigStore(configPath: string, options: AgentGatewayOptio
       lastRedaction = redaction.config;
       return { raw: parsed as RawConfigFile, parseError: false, redaction: redaction.config };
     } catch (err) {
-      console.error("Could not parse config.json:", err);
+      reportBroken(jsonProblem(err));
       return { raw: {}, parseError: true, redaction: redactionFallback() };
     }
   }, follower?.recheckMs);
@@ -279,6 +304,8 @@ export function createConfigStore(configPath: string, options: AgentGatewayOptio
   let memorySecret: string | undefined;
 
   function persist(merged: RawConfigFile): void {
+    // `merged` starts from what could be read: writing it over a broken file would erase its settings.
+    if (cache.get().parseError) throw new Error(`${configPath} is not valid JSON, so it was not changed. Fix the file first.`);
     writeJsonAtomic(configPath, merged);
     cache.invalidate();
   }

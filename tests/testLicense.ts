@@ -3,6 +3,7 @@
  *   - generates a throwaway Ed25519 key pair and points the gateway at its public half
  *     (MONT_PUBLIC_KEY), so tests never need the real signing key
  *   - clears MONT_LICENSE_KEY so the developer's own key cannot leak into a test
+ *   - sets NODE_ENV=test, which the simulate-trial-expiry route needs to exist
  * Then mint keys with testLicense(). Gateways in tests get `licenseKey: TEST_AGENCY_KEY` and a
  * temp `licenseAnchorFile` by default (see helpers.ts), so ~/.montweel is never touched.
  */
@@ -14,6 +15,7 @@ export const TEST_PUBLIC_KEY = pair.publicKey.export({ format: "der", type: "spk
 export const TEST_PRIVATE_KEY = pair.privateKey;
 process.env.MONT_PUBLIC_KEY = TEST_PUBLIC_KEY;
 delete process.env.MONT_LICENSE_KEY;
+process.env.NODE_ENV = "test";
 
 const DAY = 24 * 3600_000;
 

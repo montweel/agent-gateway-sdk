@@ -1,7 +1,6 @@
 import type { Response, Router } from "express";
 import type { GatewayContext } from "../context";
 import type { AuthenticatedRequest } from "../types";
-import { verifyLicenseKey } from "../license";
 import { sendError, sendInternalError } from "../utils";
 
 /** License status (any signed-in user) and key management (admin only). */
@@ -24,13 +23,13 @@ export function registerLicenseRoutes(router: Router, ctx: GatewayContext): void
         sendError(res, 400, "Bad Request", "licenseKey must be a MONT-... key.");
         return;
       }
-      const result = verifyLicenseKey(licenseKey);
+      const result = await license.saveLicenseKey(licenseKey);
       if (!result.ok) {
+        // Nothing was stored: the previous license, if any, is still active.
         sendError(res, 400, "Bad Request", result.reason);
         return;
       }
-      await license.saveLicenseKey(licenseKey);
-      res.json(await license.resolveLicenseStatus());
+      res.json(result.status);
     } catch (err) {
       sendInternalError(res, "Save license error", err, "Could not save the license key.");
     }
@@ -46,13 +45,12 @@ export function registerLicenseRoutes(router: Router, ctx: GatewayContext): void
     }
   });
 
-  // Dev/test helper: ?state=expired (trial began 8 days ago) or ?state=active (trial begins now).
+  // The route below resets the trial clock and the one-trial-key-per-machine claim, so it exists only in test runs.
+  if (process.env.NODE_ENV !== "test") return;
+
+  // Test helper: ?state=expired (trial began 8 days ago) or ?state=active (trial begins now).
   // Also accepts { "state": "expired" | "active" } or { "expired": boolean } in the body.
   router.post("/license/simulate-trial-expiry", async (req: AuthenticatedRequest, res: Response) => {
-    if (process.env.NODE_ENV === "production") {
-      sendError(res, 404, "Not Found", "Not available in production.");
-      return;
-    }
     if (!auth.requireAdmin(req, res)) return;
     try {
       const body = (req.body ?? {}) as { state?: unknown; expired?: unknown };

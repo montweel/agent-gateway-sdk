@@ -47,6 +47,7 @@ export declare const EDIT_APPROVE_REQUIRES_PRO_MESSAGE = "Edit & Approve require
 export declare function featuresFor(tier: LicenseTier, maxWorkspaces: number): LicenseFeatures;
 export interface LicenseStatus {
     valid: boolean;
+    /** The key or trial ran out. False for a key refused for another reason (see `reason`). */
     expired: boolean;
     isTrial: boolean;
     tier: LicenseTier;
@@ -113,14 +114,24 @@ export interface LicenseService {
     /** Background refresh (other processes may activate a key; keys expire). */
     start(intervalMs?: number): void;
     stop(): void;
-    /** Stores a key that already passed verifyLicenseKey. */
-    saveLicenseKey(licenseKey: string): Promise<void>;
+    /**
+     * Checks signature, expiry and trial eligibility, then stores the key. A refused key changes
+     * nothing: whatever license was active before stays active.
+     */
+    saveLicenseKey(licenseKey: string): Promise<SaveKeyResult>;
     removeLicenseKey(): Promise<void>;
     /** Startup: restore trial start + license key from mont-state.json / ~/.montweel/anchor.json into logs.db. */
     restoreState(): Promise<void>;
     /** Dev/test helper: restart the trial now, or backdate it so it ended yesterday. */
     simulateTrial(expired: boolean): Promise<void>;
 }
+export type SaveKeyResult = {
+    ok: true;
+    status: LicenseStatus;
+} | {
+    ok: false;
+    reason: string;
+};
 export interface LicenseServiceOptions {
     /** mont-state.json location (default: next to logs.db is chosen by the caller). */
     licenseFile: string;

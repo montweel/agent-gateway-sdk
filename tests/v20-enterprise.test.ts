@@ -117,7 +117,7 @@ describe("1. Ed25519 offline license enforcement", () => {
     assert.equal(verifyLicenseKey("not a key").ok, false);
   });
 
-  test("Community gates: workspaces, Edit & Approve and ledger verification need a key; activation unlocks instantly; expiry relocks", async () => {
+  test("Community gates: workspaces, Edit & Approve and ledger verification need a key; activation unlocks instantly; an expired key changes nothing", async () => {
     const h = await makeHarness({
       license: null,
       rules: { "POST /api/refund": { mode: "REQUIRE_APPROVAL", description: "" } },
@@ -150,12 +150,13 @@ describe("1. Ed25519 offline license enforcement", () => {
     assert.equal((await h.admin("POST", "/workspaces", { name: "Acme" })).status, 201);
     assert.equal((await h.admin("GET", "/audit/verify")).status, 200);
 
-    // An expired key falls back to Community (and says why).
+    // An expired key is refused (and says why); the working license stays.
     const old = signLicenseV2({ tier: "AGENCY", orgName: "Old", maxWorkspaces: 3, expiresAt: Date.now() - DAY, iat: Date.now() - 30 * DAY }, TEST_PRIVATE_KEY);
     const st = await h.admin("POST", "/license", { licenseKey: old });
-    assert.equal(st.data.tier, "COMMUNITY");
-    assert.equal(st.data.expired, true);
-    assert.equal((await h.admin("GET", "/audit/verify")).status, 402);
+    assert.equal(st.status, 400);
+    assert.match(st.data.message, /has expired/);
+    assert.equal((await h.admin("GET", "/license")).data.tier, "AGENCY");
+    assert.equal((await h.admin("GET", "/audit/verify")).status, 200);
     // A bad key is refused outright.
     assert.equal((await h.admin("POST", "/license", { licenseKey: "MONT-V2.abc.def" })).status, 400);
   });

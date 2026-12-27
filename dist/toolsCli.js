@@ -3,6 +3,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.TOOLS_USAGE = void 0;
 exports.toolsCommand = toolsCommand;
 /**
  * `agent-gateway-sdk tools list | diff | approve`: review MCP tool definitions from a terminal.
@@ -22,7 +23,7 @@ const approvals_1 = require("./core/approvals");
 const constants_1 = require("./core/constants");
 const toolPins_1 = require("./core/toolPins");
 const toolScanner_1 = require("./core/toolScanner");
-const USAGE = "Usage: agent-gateway-sdk tools list | tools diff <server-id> <tool> | tools approve <server-id> <tool> --hash <hash>   [--data-dir <dir>]";
+exports.TOOLS_USAGE = "Usage: agent-gateway-sdk tools list | tools diff <server-id> <tool> | tools approve <server-id> <tool> --hash <hash>   [--data-dir <dir>]";
 function osUser() {
     try {
         return os_1.default.userInfo().username;
@@ -80,7 +81,7 @@ async function toolsCommand(argv) {
     const [action, serverId, toolName, ...extra] = positionals;
     const needsTool = action === "diff" || action === "approve";
     if (extra.length || (needsTool ? !serverId || !toolName : action !== "list" || serverId !== undefined) || (action === "approve") !== (values.hash !== undefined)) {
-        console.error(USAGE);
+        console.error(exports.TOOLS_USAGE);
         return 1;
     }
     const db = await open(path_1.default.resolve(values["data-dir"] ?? process.cwd()));

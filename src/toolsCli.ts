@@ -19,7 +19,7 @@ import { approvePin, diffJson, diffPin, findingsOf, getPin, listPins } from "./c
 import type { PinRow } from "./core/toolPins";
 import { visible } from "./core/toolScanner";
 
-const USAGE = "Usage: agent-gateway-sdk tools list | tools diff <server-id> <tool> | tools approve <server-id> <tool> --hash <hash>   [--data-dir <dir>]";
+export const TOOLS_USAGE = "Usage: agent-gateway-sdk tools list | tools diff <server-id> <tool> | tools approve <server-id> <tool> --hash <hash>   [--data-dir <dir>]";
 
 function osUser(): string {
   try {
@@ -77,7 +77,7 @@ export async function toolsCommand(argv: string[]): Promise<number> {
   const [action, serverId, toolName, ...extra] = positionals;
   const needsTool = action === "diff" || action === "approve";
   if (extra.length || (needsTool ? !serverId || !toolName : action !== "list" || serverId !== undefined) || (action === "approve") !== (values.hash !== undefined)) {
-    console.error(USAGE);
+    console.error(TOOLS_USAGE);
     return 1;
   }
 

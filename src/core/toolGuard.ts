@@ -7,7 +7,7 @@ import { bucketIp } from "./rateLimit";
 import { buildSnapshot, createAudit, discardPending, queuePending } from "./pendingQueue";
 import type { AuditEntry, Caller } from "./pendingQueue";
 import type { CallPin } from "./toolPins";
-import { withTimeout } from "./utils";
+import { ruleDetail, withTimeout } from "./utils";
 import { applyOperatingMode, emergencyFloor } from "./operatingMode";
 import { applyMonitor } from "./policyMode";
 import { callerIdOf, extractAmount } from "./guards";
@@ -335,7 +335,7 @@ export function createMcpGuard(ctx: GatewayContext): McpGuard {
           userAgent: caller.userAgent,
           redaction: found?.record,
           detail: would
-            ? `mcp ${why}${entry ? ` [rule ${entry.key}]` : ""}`
+            ? `mcp ${entry ? ruleDetail(why, entry.key) : why}`
             : pin.shadow
               ? `mcp shadow: would have blocked (tool-poisoning): ${pin.shadow.reason}${note}`
               : shadow
